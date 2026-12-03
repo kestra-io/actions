@@ -3,7 +3,9 @@
 # on purpose: the `code = """..."""` text block of a Java `@Example`, a whole `@Schema(...)` annotation
 # (title, description, example and defaultValue land in the plugin docs, e.g. `jdbc:ucanaccess:///path`), and
 # a fenced code block (``` or ~~~) of a Markdown file (README.md, plugin doc/*.md, e.g. a flow with
-# `url: jdbc:postgresql://db.example.invalid:5432/analytics`). A verified secret is kept wherever it is.
+# `url: jdbc:postgresql://db.example.invalid:5432/analytics`), and a Java comment (a whole-line `//` or a
+# `/* ... */` block, Javadoc included, e.g. `http://user:pass@proxy:3128` explaining why a proxy address is
+# never logged). A verified secret is kept wherever it is.
 # TruffleHog places a finding by looking its Raw value up in the file; when a detector rewrites the value (JDBC
 # reports both `jdbc:trino://host:port/` and a cleaned-up `jdbc:trino://host:port/`).`), the lookup fails and the
 # reported line is off (84 for a match on line 82, past the end of its @Schema). So a finding whose Raw is not on
@@ -38,6 +40,19 @@ java_examples='
         else if (c == ")" && --depth == 0) { print sstart, NR; schema = 0; break }
       }
     }
+
+    # Comments: a whole-line `//` comment, and a `/* ... */` block (Javadoc included) that opens at the start of
+    # a line, up to the line closing it, or the line before when code follows the `*/` there. A comment after
+    # code on the same line is not one: the secret may be in the code.
+    !comment && /^[[:space:]]*\/\// { print NR, NR }
+    !comment && /^[[:space:]]*\/\*/ { comment = 1; cstart = NR; rest = substr($0, index($0, "/*") + 2) }
+    comment && NR > cstart { rest = $0 }
+    comment && (at = index(rest, "*/")) {
+      cend = (substr(rest, at + 2) ~ /^[[:space:]]*$/) ? NR : NR - 1
+      if (cend >= cstart) print cstart, cend
+      comment = 0
+    }
+    END { if (comment) print cstart, NR }
 '
 
 # A fence is 3+ backticks or tildes, indented or not (code blocks in list items); it closes on a line holding
