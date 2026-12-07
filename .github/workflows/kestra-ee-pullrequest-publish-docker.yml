@@ -10,7 +10,7 @@ on:
         required: true
       GCP_SERVICE_ACCOUNT:
         description: "The github@kestra-host service account key, used to push the PR image to docker-gha-private, pull the base image and authenticate to the maven-remote Artifact Registry proxy."
-        required: true
+        required: false
       OTLP_ENDPOINT:
         description: 'OTLP endpoint for OpenTelemetry export'
         required: false
