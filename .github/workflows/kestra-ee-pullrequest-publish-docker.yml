@@ -7,6 +7,7 @@ on:
         description: 'Deprecated, unused. Kept so callers still passing it do not fail.'
         required: false
       GOOGLE_SERVICE_ACCOUNT:
+        description: "The GCP service account key used to push the image to the docker-gha-private Artifact Registry."
         required: true
       GCP_SERVICE_ACCOUNT:
         description: "The GCP service account used to authenticate to the maven-remote Artifact Registry proxy."
@@ -72,7 +73,7 @@ jobs:
     # the `exe` artifact then comes from another job of the same run).
     if: ${{ !cancelled() && needs.build-artifacts.result != 'failure' }}
     env:
-      GITHUB_IMAGE_PATH: ghcr.io/kestra-io/kestra-ee-pr
+      GCP_IMAGE_PATH: europe-west1-docker.pkg.dev/kestra-host/docker-gha-private/kestra-ee-pr
     steps:
       # Run first, before checkout, so setup time is captured by the trace/host metrics.
       - name: Setup - OpenTelemetry
@@ -93,13 +94,20 @@ jobs:
       - name: Docker init
         uses: kestra-io/actions/composite/setup-docker@main
 
-      # Docker Login
-      - name: Docker - Login to GitHub registry
+      # Docker Login: the base image (docker repo) and the PR image (docker-gha-private repo)
+      - name: GCP - Auth
+        id: glogin
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Docker - Login to Google Cloud registry
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          registry: europe-west1-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.glogin.outputs.access_token }}
 
       # Build Docker Image
       - name: Artifacts - Download executable
@@ -140,12 +148,10 @@ jobs:
           context: kestra-ee/.
           file: ./kestra-ee/Dockerfile.pr
           push: true
-          tags: ${{ env.GITHUB_IMAGE_PATH }}:${{ github.event.pull_request.number }}
+          tags: ${{ env.GCP_IMAGE_PATH }}:${{ github.event.pull_request.number }}
           build-args: |
             KESTRA_DOCKER_BASE_VERSION=${{ steps.base.outputs.tag }}
           platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       # Add comment on pull request
       - name: Add comment to PR
@@ -155,9 +161,9 @@ jobs:
           title: "🐋 Docker image"
           template: |
             ```
-            ${{ env.GITHUB_IMAGE_PATH }}:${{ github.event.pull_request.number }}
+            ${{ env.GCP_IMAGE_PATH }}:${{ github.event.pull_request.number }}
             ```
 
             ```bash
-            docker run --pull=always --rm -it -p 8080:8080 --user=root -v /var/run/docker.sock:/var/run/docker.sock -v /tmp:/tmp ${{ env.GITHUB_IMAGE_PATH }}:${{ github.event.pull_request.number }} server local
+            docker run --pull=always --rm -it -p 8080:8080 --user=root -v /var/run/docker.sock:/var/run/docker.sock -v /tmp:/tmp ${{ env.GCP_IMAGE_PATH }}:${{ github.event.pull_request.number }} server local
             ```
