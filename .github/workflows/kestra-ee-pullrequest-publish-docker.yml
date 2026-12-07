@@ -7,11 +7,10 @@ on:
         description: 'Deprecated, unused. Kept so callers still passing it do not fail.'
         required: false
       GOOGLE_SERVICE_ACCOUNT:
-        description: "The GCP service account key used to push the image to the docker-gha-private Artifact Registry."
         required: true
       GCP_SERVICE_ACCOUNT:
-        description: "The GCP service account used to authenticate to the maven-remote Artifact Registry proxy."
-        required: false
+        description: "The github@kestra-host service account key, used to push the PR image to docker-gha-private, pull the base image and authenticate to the maven-remote Artifact Registry proxy."
+        required: true
       OTLP_ENDPOINT:
         description: 'OTLP endpoint for OpenTelemetry export'
         required: false
