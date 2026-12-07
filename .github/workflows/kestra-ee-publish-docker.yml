@@ -161,7 +161,6 @@ jobs:
             deprecated-alias: ""
     env:
       GCP_IMAGE_PATH: europe-west1-docker.pkg.dev/kestra-host/docker/kestra-ee
-      GITHUB_IMAGE_PATH: ghcr.io/kestra-io/kestra-ee
       CLOUD_GCP_IMAGE_PATH: europe-west1-docker.pkg.dev/kestra-host/docker-private/kestra-cloud
     steps:
       # Run first, before checkout, so setup time is captured by the trace/host metrics.
@@ -329,9 +328,7 @@ jobs:
           context: kestra-ee/.
           push: ${{ inputs.dry-run == false }}
           tags: |
-            ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }}
             ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }}
-            ${{ matrix.image.deprecated-alias != '' && format('{0}:{1}{2}', env.GITHUB_IMAGE_PATH, steps.vars.outputs.base_tag, matrix.image.deprecated-alias) || '' }}
             ${{ matrix.image.deprecated-alias != '' && format('{0}:{1}{2}', env.GCP_IMAGE_PATH, steps.vars.outputs.base_tag, matrix.image.deprecated-alias) || '' }}
           platforms: linux/amd64,linux/arm64
           network: host
@@ -348,7 +345,7 @@ jobs:
         uses: kestra-io/actions/composite/kestra-ee/cloud-image@main
         with:
           context: kestra-ee
-          base-image: ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }}
+          base-image: ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }}
           image: ${{ env.CLOUD_GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }}
           kestra-version: ${{ github.ref_name }}
 
@@ -360,10 +357,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') && steps.vars.outputs.minor_semver != '' && (inputs.dry-run == false)
         run: |
           regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.minor_semver }}${{ matrix.image.tag }}
-          regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.minor_semver }}${{ matrix.image.tag }}
           if [[ -n "${{ matrix.image.deprecated-alias }}" ]]; then
             regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.minor_semver }}${{ matrix.image.deprecated-alias }}
-            regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.minor_semver }}${{ matrix.image.deprecated-alias }}
           fi
 
       - name: Retag to latest
@@ -376,10 +371,8 @@ jobs:
           fi
 
           regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:latest${{ matrix.image.tag }}
-          regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:latest${{ matrix.image.tag }}
           if [[ -n "${{ matrix.image.deprecated-alias }}" ]]; then
             regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:latest${{ matrix.image.deprecated-alias }}
-            regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:latest${{ matrix.image.deprecated-alias }}
           fi
 
       - name: Retag to LTS
@@ -393,10 +386,8 @@ jobs:
           fi
 
           regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:latest-lts${{ matrix.image.tag }}
-          regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:latest-lts${{ matrix.image.tag }}
           if [[ -n "${{ matrix.image.deprecated-alias }}" ]]; then
             regctl image copy ${{ env.GCP_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GCP_IMAGE_PATH }}:latest-lts${{ matrix.image.deprecated-alias }}
-            regctl image copy ${{ env.GITHUB_IMAGE_PATH }}:${{ steps.vars.outputs.tag }} ${{ env.GITHUB_IMAGE_PATH }}:latest-lts${{ matrix.image.deprecated-alias }}
           fi
 
       - name: Cloud - Retag to minor semver version
