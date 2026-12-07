@@ -143,7 +143,7 @@ Two more things happen in image mode:
     needs: docker
     uses: kestra-io/actions/.github/workflows/image-security-scan.yml@main
     with:
-      image: ghcr.io/kestra-io/kestra-ee-pr
+      image: europe-west1-docker.pkg.dev/kestra-host/docker-gha-private/kestra-ee-pr
       tags: ${{ github.event.pull_request.number }}
       dry-run: true
     secrets: inherit
