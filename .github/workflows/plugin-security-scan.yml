@@ -14,6 +14,7 @@ on:
       OTLP_HEADERS:
         required: false
       GCP_SERVICE_ACCOUNT:
+        description: "DEPRECATED (SEC-2311), no longer read: GCP access goes through Workload Identity Federation (ci-reader)"
         required: false
 
 concurrency:
@@ -26,6 +27,7 @@ permissions:
   checks: write
   pull-requests: write
   packages: read
+  id-token: write
 
 jobs:
   scan:
