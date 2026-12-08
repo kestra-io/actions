@@ -1,5 +1,5 @@
 name: Generate Translations
-description: "Generates translations for the EE UI with Gemini on Vertex AI. Authenticates as translator through Workload Identity Federation (the caller job grants `id-token: write`), or with a deprecated key passed as `gcp-credentials`."
+description: "Generates translations for the EE UI with Gemini on Vertex AI. Authenticates as translator through Workload Identity Federation: the caller job grants `id-token: write`."
 
 inputs:
   github-token:
@@ -9,12 +9,8 @@ inputs:
     description: 'If true, forces a full re-translation of every key, ignoring the fingerprints'
     required: false
     default: false
-  gcp-credentials:
-    description: 'Deprecated (SEC-2311): service account key JSON. When set, it is used instead of Workload Identity Federation, for callers (release branches) not migrated yet.'
-    required: false
-    default: ''
   workload-identity-provider:
-    description: 'GCP Workload Identity Federation provider, used when gcp-credentials is empty.'
+    description: 'GCP Workload Identity Federation provider.'
     required: false
     default: 'projects/956000344026/locations/global/workloadIdentityPools/github/providers/github'
   service-account:
@@ -140,17 +136,10 @@ runs:
     # which the fingerprints now answer directly and without git. It never took effect anyway —
     # it was read from `github.event.inputs`, which is empty on `pull_request`.
     - name: Authenticate to Google Cloud (translator, Workload Identity Federation)
-      if: inputs.gcp-credentials == ''
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
         workload_identity_provider: ${{ inputs.workload-identity-provider }}
         service_account: ${{ inputs.service-account }}
-
-    - name: Authenticate to Google Cloud (deprecated key)
-      if: inputs.gcp-credentials != ''
-      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-      with:
-        credentials_json: ${{ inputs.gcp-credentials }}
 
     - name: Generate translations
       run: npm run translations:generate -- ${{ inputs.retranslate_modified_keys }}
