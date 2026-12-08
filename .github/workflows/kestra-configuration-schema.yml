@@ -1,0 +1,66 @@
+name: Configuration Schema
+
+on:
+  workflow_call:
+    inputs:
+      kestra-version:
+        description: "Kestra version to find compatible plugins for: develop or a release tag"
+        type: string
+        required: true
+      edition:
+        description: "Kestra edition: 'oss' or 'ee'. EE includes EE only plugins."
+        type: string
+        required: false
+        default: 'oss'
+      output-path:
+        description: "File name of the generated schema"
+        type: string
+        required: true
+      gcs-destination:
+        description: "GCS destination path for the schema file"
+        type: string
+        required: true
+      runs-on:
+        description: "Runner label"
+        type: string
+        required: false
+        default: 'ubuntu-latest'
+    secrets:
+      SLACK_WEBHOOK_URL:
+        required: false
+
+jobs:
+  generate:
+    name: Generate Configuration Schema
+    runs-on: ${{ inputs.runs-on }}
+    continue-on-error: true
+    # id-token: write lets the upload authenticate as schema-publisher through WIF (SEC-2311), which is bound to this
+    # workflow on main; the caller job must grant it too.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download executable
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: exe
+          path: build/executable
+
+      - name: Prepare executable
+        run: cp build/executable/* build/executable/kestra && chmod +x build/executable/kestra
+
+      - name: Generate and publish schema
+        uses: kestra-io/actions/composite/kestra/kestra-configuration-schema@main
+        with:
+          kestra-version: ${{ inputs.kestra-version }}
+          executable-path: build/executable/kestra
+          output-path: ${{ inputs.output-path }}
+          edition: ${{ inputs.edition }}
+          gcs-destination: ${{ inputs.gcs-destination }}
+
+      - name: Slack - Schema generation failure
+        if: failure()
+        uses: kestra-io/actions/composite/slack-status@main
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          channel: 'C09FF36GKE1'

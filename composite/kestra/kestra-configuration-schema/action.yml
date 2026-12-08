@@ -22,9 +22,6 @@ inputs:
   gcs-destination:
     description: "GCS destination path for the schema file"
     required: true
-  gcp-credentials-json:
-    description: "GCP service account credentials JSON"
-    required: true
 outputs:
   schema-path:
     description: "Path to the generated schema file"
@@ -38,12 +35,15 @@ runs:
         distribution: temurin
         java-version: ${{ inputs.java-version }}
 
-    - name: GCP - Auth
+    # schema-publisher is bound to the .github/workflows/kestra-configuration-schema.yml reusable workflow on main
+    # (SEC-2311): call that workflow, not this action directly, and grant it id-token: write.
+    - name: GCP - Auth with schema-publisher (Workload Identity Federation)
       id: gcp-auth
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
         token_format: ${{ inputs.edition == 'ee' && 'access_token' || '' }}
-        credentials_json: ${{ inputs.gcp-credentials-json }}
+        workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+        service_account: schema-publisher@kestra-dev.iam.gserviceaccount.com
 
     - name: Fetch and install plugins
       id: install-plugins
