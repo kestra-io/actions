@@ -26,6 +26,14 @@ inputs:
   submodules:
     required: false
     default: 'false'
+  permission-contents:
+    required: false
+    default: ''
+    description: Contents permission of the token (read or write). Empty requests every permission of the installation.
+  permission-pull-requests:
+    required: false
+    default: ''
+    description: Pull requests permission of the token (read or write). Empty requests every permission of the installation.
 
 runs:
   using: composite
@@ -49,6 +57,8 @@ runs:
         private-key: ${{ inputs.gh-app-private-key }}
         owner: ${{ steps.repo-meta.outputs.owner }}
         repositories: ${{ steps.repo-meta.outputs.name }}
+        permission-contents: ${{ inputs.permission-contents }}
+        permission-pull-requests: ${{ inputs.permission-pull-requests }}
 
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
