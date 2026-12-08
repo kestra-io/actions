@@ -14,11 +14,11 @@ on:
       SLACK_RELEASES_WEBHOOK_URL:
         required: false
       GH_BOT_APP_ID:
-        description: "GitHub App Client ID."
-        required: true
+        description: "Unused, kept so that callers still passing it do not fail."
+        required: false
       GH_BOT_PRIVATE_KEY:
-        description: "GitHub App private key."
-        required: true
+        description: "Unused, kept so that callers still passing it do not fail."
+        required: false
       GCP_SERVICE_ACCOUNT:
         description: "GCP service account key JSON for Maven mirror authentication."
         required: false
