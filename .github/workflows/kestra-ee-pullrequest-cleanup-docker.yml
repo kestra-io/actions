@@ -1,0 +1,34 @@
+name: Pull Request - Cleanup Docker
+
+on:
+  workflow_call: {}
+
+jobs:
+  delete:
+    name: Pull Request - Delete Docker
+    runs-on: kestra-private-4cpu-8gb
+    # No image is published for Dependabot runs
+    if: github.actor != 'dependabot[bot]'
+    # id-token: write lets the job delete as pr-image-publisher through WIF (SEC-2311); the caller job must grant it too.
+    permissions:
+      id-token: write
+    steps:
+      - name: GCP - Auth with pr-image-publisher (Workload Identity Federation)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+          service_account: pr-image-publisher@kestra-dev.iam.gserviceaccount.com
+
+      - name: GCP - Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Delete the PR image
+        shell: bash
+        env:
+          IMAGE: europe-west1-docker.pkg.dev/kestra-host/docker-gha-private/kestra-ee-pr:${{ github.event.pull_request.number }}
+        run: |
+          # A PR whose image build failed or was skipped has nothing to delete
+          if ! out=$(gcloud artifacts docker images delete "$IMAGE" --delete-tags --quiet 2>&1); then
+            echo "$out"
+            grep -qi "not found" <<< "$out"
+          fi
