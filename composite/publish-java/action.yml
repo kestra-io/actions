@@ -53,13 +53,6 @@ inputs:
     # POC: the sandbox repository, until the production one exists.
     default: 'https://europe-west1-maven.pkg.dev/kestra-sandbox/kestra-plugins-public'
 
-  gcp-service-account:
-    description: >-
-      GCP service account key JSON with write access to kestra-repository-url. Takes precedence over
-      secrets.GCP_SERVICE_ACCOUNT. Only read when maven-repositories lists `kestra`.
-    required: false
-    default: ''
-
 outputs:
   limit-reached:
     description: "'true' when Maven Central rejected the release because the namespace hit its monthly release size limit"
@@ -171,7 +164,8 @@ runs:
       if: ${{ steps.targets.outputs.kestra == 'true' }}
       uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
       with:
-        credentials_json: ${{ inputs.gcp-service-account || fromJson(inputs.secrets).GCP_SERVICE_ACCOUNT }}
+        workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+        service_account: release-publisher@kestra-dev.iam.gserviceaccount.com
         token_format: 'access_token'
         # Leave the job's own ADC (GOOGLE_APPLICATION_CREDENTIALS) untouched.
         export_environment_variables: false

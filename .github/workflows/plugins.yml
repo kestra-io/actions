@@ -45,12 +45,15 @@ on:
         type: string
         default: 'central'
 
+# id-token: write lets the Maven proxy read as ci-reader, and a private release publish as release-publisher, through
+# Workload Identity Federation (SEC-2311). A caller that does not grant it fails at startup.
 permissions:
   contents: write
   checks: write
   actions: read
   pull-requests: write
   packages: read
+  id-token: write
 
 env:
   COMPATIBILITY_JAVA_VERSION: '25'
@@ -124,22 +127,6 @@ jobs:
       # Route Gradle Maven reads through the GCP maven-remote caching proxy (avoids Maven Central 429s)
       - name: Setup - Maven proxy
         uses: kestra-io/actions/composite/kestra-ee/setup-maven-proxy@main
-        with:
-          gcp-service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-
-      # Application Default Credentials for the job: exports GOOGLE_APPLICATION_CREDENTIALS, used by tests and
-      # tools that rely on ADC (e.g. plugin live tests). Deliberately separate from the Maven proxy setup above,
-      # which authenticates only to mint the Artifact Registry token and exports no environment variables.
-      # This uses the GCP_SERVICE_ACCOUNT secret (the "github" service account).
-      - name: GCP - Check credentials availability (ADC)
-        id: gcp-adc-check
-        run: echo "available=${{ secrets.GCP_SERVICE_ACCOUNT != '' }}" >> $GITHUB_OUTPUT
-
-      - name: GCP - Auth with github service account (ADC)
-        if: steps.gcp-adc-check.outputs.available == 'true'
-        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
-        with:
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       # Setup unit tests environment
       - name: Setup - Unit test
@@ -216,12 +203,13 @@ jobs:
             echo "Publish enabled: branch run with non-tagged HEAD."
           fi
 
-      # Refresh auth to avoid expired tokens during long test/build phases before private publish
-      - name: GCP - Refresh auth with github service account
+      # Application Default Credentials for the private release publish (the artifactregistry Gradle plugin reads them).
+      - name: GCP - Auth with release-publisher (Workload Identity Federation)
         uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
         if: ${{ inputs.sonatype-publish == false && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') && steps.publish-guard.outputs.should-publish == 'true' }}
         with:
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+          service_account: release-publisher@kestra-dev.iam.gserviceaccount.com
 
       # Publish
       - name: Publish - Java
