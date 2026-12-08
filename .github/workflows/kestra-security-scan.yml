@@ -29,8 +29,13 @@ concurrency:
   group: kestra-security-scan-${{ github.repository }}-${{ github.ref }}
   cancel-in-progress: false
 
-# No permissions block on purpose (SEC-2311): security-scan.yml takes the caller's permissions as they are, so a
-# caller granting id-token: write gets the ci-reader Workload Identity Federation steps there. See its comment.
+permissions:
+  contents: read
+  actions: read
+  checks: write
+  pull-requests: write
+  packages: read
+  id-token: write
 
 jobs:
   scan:

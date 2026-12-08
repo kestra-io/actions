@@ -142,6 +142,10 @@ Two more things happen in image mode:
   scan-image:
     needs: docker
     uses: kestra-io/actions/.github/workflows/image-security-scan.yml@main
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
     with:
       image: ghcr.io/kestra-io/kestra-ee-pr
       tags: ${{ github.event.pull_request.number }}
@@ -152,8 +156,9 @@ Two more things happen in image mode:
   A call that ships (dry-run false) must only pass tags the tower's list
   holds: the tower keeps one state per image × tag and only the tags its sweep
   rescans can ever be marked fixed. A caller passes `OTLP_SECURITY_ENDPOINT` /
-  `OTLP_SECURITY_HEADERS` to ship and `GCP_SERVICE_ACCOUNT` for `*-docker.pkg.dev`
-  (Artifact Registry) images.
+  `OTLP_SECURITY_HEADERS` to ship, and must grant `id-token: write`: the scan job
+  reads `*-docker.pkg.dev` (Artifact Registry) images as `ci-reader` through
+  Workload Identity Federation, and fails to start without it.
 
 Whichever way in, the documents are the same: `github.*` is the run that
 scanned (a caller's branch and event, or the tower's dispatch), and consumers
