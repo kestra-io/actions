@@ -250,12 +250,14 @@ jobs:
           unit-report-path: kestra-ee/ui-ee/test-report.junit.xml
           storybook-report-path: kestra-ee/ui-ee/test-report.storybook.junit.xml
 
-      # Only after every test above passed, on the main branches
-      - name: Storybook - Publish
-        if: ${{ success() }}
-        continue-on-error: true
-        uses: kestra-io/actions/composite/publish-storybook@main
-        with:
-          working-directory: kestra-ee/ui-ee
-          destination: kestra-io/kestra-ee/storybook/ui-ee
-          google-service-account: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+      # Disabled (SEC-2311): GOOGLE_SERVICE_ACCOUNT was deleted on 2026-12-09 (kestra-io/infra#290).
+      # Re-enable once a WIF service account can write gs://internal-kestra-host.
+      # # Only after every test above passed, on the main branches
+      # - name: Storybook - Publish
+      #   if: ${{ success() }}
+      #   continue-on-error: true
+      #   uses: kestra-io/actions/composite/publish-storybook@main
+      #   with:
+      #     working-directory: kestra-ee/ui-ee
+      #     destination: kestra-io/kestra-ee/storybook/ui-ee
+      #     google-service-account: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}

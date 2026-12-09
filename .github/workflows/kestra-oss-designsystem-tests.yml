@@ -98,12 +98,14 @@ jobs:
         working-directory: ui/packages/design-system
         run: npm run test:storybook
 
-      # Only after every test above passed, on the main branches
-      - name: Storybook - Publish
-        if: ${{ success() }}
-        continue-on-error: true
-        uses: kestra-io/actions/composite/publish-storybook@main
-        with:
-          working-directory: ui/packages/design-system
-          destination: kestra-io/kestra/storybook/design-system
-          google-service-account: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+      # Disabled (SEC-2311): GOOGLE_SERVICE_ACCOUNT was deleted on 2026-12-09 (kestra-io/infra#290).
+      # Re-enable once a WIF service account can write gs://internal-kestra-host.
+      # # Only after every test above passed, on the main branches
+      # - name: Storybook - Publish
+      #   if: ${{ success() }}
+      #   continue-on-error: true
+      #   uses: kestra-io/actions/composite/publish-storybook@main
+      #   with:
+      #     working-directory: ui/packages/design-system
+      #     destination: kestra-io/kestra/storybook/design-system
+      #     google-service-account: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}

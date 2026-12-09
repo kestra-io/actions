@@ -7,7 +7,8 @@ on:
         description: 'Deprecated, unused. Kept so callers still passing it do not fail.'
         required: false
       GOOGLE_SERVICE_ACCOUNT:
-        required: true
+        description: "DEPRECATED, unused (SEC-2311: the secret was deleted on 2026-12-09). Kept so callers still passing it do not fail."
+        required: false
       GCP_SERVICE_ACCOUNT:
         description: "DEPRECATED, unused (SEC-2311: the image is pushed as pr-image-publisher through WIF). Kept so callers still passing it do not fail."
         required: false
@@ -50,7 +51,6 @@ jobs:
     if: ${{ !inputs.skip-build }}
     uses: ./.github/workflows/kestra-ee-build-artifacts.yml
     secrets:
-      GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
       OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
       OTLP_HEADERS: ${{ secrets.OTLP_HEADERS }}
       GH_BOT_CLIENT_ID: ${{ secrets.GH_BOT_CLIENT_ID }}
