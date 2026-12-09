@@ -208,7 +208,7 @@ jobs:
         uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
         if: ${{ inputs.sonatype-publish == false && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') && steps.publish-guard.outputs.should-publish == 'true' }}
         with:
-          workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: release-publisher@kestra-dev.iam.gserviceaccount.com
 
       # Publish
