@@ -13,8 +13,8 @@ on:
         description: "The GitHub Token."
         required: true
       GOOGLE_SERVICE_ACCOUNT:
-        description: 'Google Service Account'
-        required: true
+        description: "DEPRECATED, unused (SEC-2311: the secret was deleted on 2026-12-09). Kept so callers still passing it do not fail."
+        required: false
       DEVELOCITY_ACCESS_KEY:
         required: false
       OTLP_ENDPOINT:
@@ -45,7 +45,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
       DEVELOCITY_ACCESS_KEY: ${{ secrets.DEVELOCITY_ACCESS_KEY }}
     steps:
       # Run first, before checkout, so setup time is captured by the trace/host metrics.

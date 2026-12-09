@@ -7,7 +7,7 @@ on:
         description: 'Deprecated, unused. Kept so callers still passing it do not fail.'
         required: false
       GOOGLE_SERVICE_ACCOUNT:
-        description: "DEPRECATED old unit test dedicated SA"
+        description: "DEPRECATED, unused (SEC-2311: the secret was deleted on 2026-12-09). Kept so callers still passing it do not fail."
         required: false
       GCP_SERVICE_ACCOUNT:
         description: "DEPRECATED, unused (SEC-2311: the Maven proxy authenticates as ci-reader through WIF). Kept so callers still passing it do not fail."

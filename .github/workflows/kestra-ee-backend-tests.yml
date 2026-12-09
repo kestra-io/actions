@@ -10,7 +10,7 @@ on:
         description: "The Slack webhook url."
         required: true
       GOOGLE_SERVICE_ACCOUNT:
-        description: "DEPRECATED old unit test dedicated SA"
+        description: "DEPRECATED, unused (SEC-2311: the secret was deleted on 2026-12-09). Kept so callers still passing it do not fail."
         required: false
       GCP_SERVICE_ACCOUNT:
         description: "The GCP service account used to authenticate to the maven-remote Artifact Registry proxy."

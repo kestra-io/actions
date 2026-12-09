@@ -8,7 +8,8 @@ on:
       GCP_SERVICE_ACCOUNT:
         required: false
       GOOGLE_SERVICE_ACCOUNT:
-        required: true
+        description: "DEPRECATED, unused (SEC-2311: the secret was deleted on 2026-12-09). Kept so callers still passing it do not fail."
+        required: false
       DOCKERHUB_USERNAME:
         description: "The DockerHub username"
         required: true
@@ -117,7 +118,6 @@ jobs:
     name: Build Artifacts
     uses: ./.github/workflows/kestra-ee-build-artifacts.yml
     secrets:
-      GOOGLE_SERVICE_ACCOUNT: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
       # Routes the Build Jar Gradle step through the GCP AR maven-remote proxy to
       # avoid Maven Central HTTP 429 on shared runner IPs. No-op if the secret is empty.
       GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
