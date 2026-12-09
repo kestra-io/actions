@@ -13,7 +13,7 @@ on:
         required: true
       SLACK_RELEASES_WEBHOOK_URL:
         required: false
-      GH_BOT_APP_ID:
+      GH_BOT_CLIENT_ID:
         description: "Unused, kept so that callers still passing it do not fail."
         required: false
       GH_BOT_PRIVATE_KEY:

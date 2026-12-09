@@ -5,7 +5,7 @@ inputs:
   gh-app-id:
     required: false
     default: ''
-    description: GitHub App Client ID (pass secrets.GH_BOT_APP_ID from the caller workflow). Without it the OSS ref lookups use github.token.
+    description: GitHub App Client ID (pass secrets.GH_BOT_CLIENT_ID from the caller workflow). Without it the OSS ref lookups use github.token.
   gh-app-private-key:
     required: false
     default: ''
