@@ -18,6 +18,12 @@ on:
         required: false
       OTLP_HEADERS:
         required: false
+      OTLP_SECURITY_ENDPOINT:
+        description: "Ingest endpoint of the security project, where the findings are shipped"
+        required: false
+      OTLP_SECURITY_HEADERS:
+        description: "Ingest headers of the security project"
+        required: false
       GCP_SERVICE_ACCOUNT:
         description: "DEPRECATED (SEC-2311), no longer read: GCP access goes through Workload Identity Federation (ci-reader)"
         required: false
