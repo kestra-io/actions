@@ -9,9 +9,6 @@ on:
       OTLP_HEADERS:
         description: 'OTLP headers for OpenTelemetry export'
         required: false
-      GCP_SERVICE_ACCOUNT:
-        description: 'GCP service account key JSON, for the Maven mirror the plugin catalog is downloaded from. Required when embed-plugins-schema-bundle is true.'
-        required: false
     inputs:
       java-version:
         description: "Java version"
@@ -112,12 +109,10 @@ jobs:
             with:
               kestraVersion: ${{ github.ref_name }}
 
-          # SEC-2311: read-only ci-reader through Workload Identity Federation (needs
-          # `id-token: write` from the caller). On failure, the key fallback below takes over.
+          # Read-only ci-reader through Workload Identity Federation (needs `id-token: write` from the caller).
           - name: Schema bundle - Authenticate to Google Cloud (ci-reader, WIF)
             id: schema-bundle-gcp-wif
             if: ${{ inputs.embed-plugins-schema-bundle }}
-            continue-on-error: true
             uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
             with:
               token_format: access_token
@@ -125,16 +120,6 @@ jobs:
               service_account: ci-reader@kestra-dev.iam.gserviceaccount.com
               export_environment_variables: false
               create_credentials_file: false
-
-      - name: Schema bundle - Authenticate to Google Cloud (key fallback)
-        id: schema-bundle-gcp-key
-        if: ${{ inputs.embed-plugins-schema-bundle && steps.schema-bundle-gcp-wif.outputs.access_token == '' }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          token_format: access_token
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-          export_environment_variables: false
-          create_credentials_file: false
 
       # Unconditional: `wait:` doesn't accept `if:` (GitHub rejects the combination as an
       # unrecognized step shape). The background step above already carries the condition —
@@ -147,7 +132,7 @@ jobs:
         if: ${{ inputs.embed-plugins-schema-bundle }}
         env:
           PLUGINS: ${{ steps.schema-bundle-plugins.outputs.plugins }}
-          MAVEN_TOKEN: ${{ steps.schema-bundle-gcp-wif.outputs.access_token || steps.schema-bundle-gcp-key.outputs.access_token }}
+          MAVEN_TOKEN: ${{ steps.schema-bundle-gcp-wif.outputs.access_token }}
         run: |
           set -euo pipefail
           kestractl plugins download "${{ github.ref_name }}" \

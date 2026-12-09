@@ -19,9 +19,6 @@ on:
       GH_BOT_PRIVATE_KEY:
         description: "Unused, kept so that callers still passing it do not fail."
         required: false
-      GCP_SERVICE_ACCOUNT:
-        description: "GCP service account key JSON for Maven mirror authentication."
-        required: false
       OTLP_ENDPOINT:
         description: 'OTLP endpoint for OpenTelemetry export'
         required: false
@@ -134,7 +131,6 @@ jobs:
       java-version: ${{ inputs.java-version }}
       embed-plugins-schema-bundle: ${{ inputs.embed-plugins-schema-bundle }}
     secrets:
-      GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
       OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
       OTLP_HEADERS: ${{ secrets.OTLP_HEADERS }}
 
@@ -228,12 +224,10 @@ jobs:
       # touch plugins at all; Download Kestra plugins further down needs both Auth and kestractl,
       # so it stays after this block rather than joining it).
       - parallel:
-          # SEC-2311: read-only ci-reader through Workload Identity Federation (needs
-          # `id-token: write` from the caller). On failure, the key fallback below takes over.
+          # Read-only ci-reader through Workload Identity Federation (needs `id-token: write` from the caller).
           - name: Authenticate to Google Cloud (ci-reader, WIF)
             id: gcp-wif
             if: ${{ inputs.use-kestra-base-images && matrix.image.name != '-slim' }}
-            continue-on-error: true
             uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
             with:
               token_format: access_token
@@ -257,20 +251,10 @@ jobs:
               username: ${{ secrets.DOCKERHUB_USERNAME }}
               password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
-      - name: Authenticate to Google Cloud (key fallback)
-        id: gcp-key
-        if: ${{ inputs.use-kestra-base-images && matrix.image.name != '-slim' && steps.gcp-wif.outputs.access_token == '' }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          token_format: access_token
-          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT }}
-          export_environment_variables: false
-          create_credentials_file: false
-
       - name: Download Kestra plugins
         if: ${{ inputs.use-kestra-base-images && matrix.image.name != '-slim' }}
         env:
-          MAVEN_TOKEN: ${{ steps.gcp-wif.outputs.access_token || steps.gcp-key.outputs.access_token }}
+          MAVEN_TOKEN: ${{ steps.gcp-wif.outputs.access_token }}
         run: |
           if [[ "${{ inputs.plugin-version }}" == *"-SNAPSHOT" ]]; then
             MAVEN_REPOSITORY="https://central.sonatype.com/repository/maven-snapshots/"
