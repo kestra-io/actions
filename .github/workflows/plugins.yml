@@ -128,6 +128,13 @@ jobs:
       - name: Setup - Maven proxy
         uses: kestra-io/actions/composite/kestra-ee/setup-maven-proxy@main
 
+      - name: GCP - Auth for unit tests (Workload Identity Federation)
+        if: ${{ inputs.skip-test == false && vars.GCP_UNIT_TEST_SERVICE_ACCOUNT != '' }}
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
+        with:
+          workload_identity_provider: projects/956000344026/locations/global/workloadIdentityPools/github/providers/github
+          service_account: ${{ vars.GCP_UNIT_TEST_SERVICE_ACCOUNT }}
+
       # Setup unit tests environment
       - name: Setup - Unit test
         if: ${{ inputs.skip-test == false }}
