@@ -161,6 +161,7 @@ jobs:
           mv "$1.tmp" "$1"
           SCRIPT
           bash "$refresh" "$token_file"
+          echo "::add-mask::$(cat "$token_file")"
           nohup bash -c "while sleep 240; do bash '$refresh' '$token_file' || true; done" > /dev/null 2>&1 &
           {
             echo "AZURE_CLIENT_ID=${{ vars.AZURE_UNIT_TEST_CLIENT_ID }}"
