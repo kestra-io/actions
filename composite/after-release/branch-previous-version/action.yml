@@ -24,6 +24,7 @@ runs:
         private-key: ${{ inputs.gh-app-private-key }}
         owner: ${{ github.repository_owner }}
         repositories: ${{ github.event.repository.name }}
+        permission-contents: write
 
     - name: Validate Kestra version format
       id: validate-format
