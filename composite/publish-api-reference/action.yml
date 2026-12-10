@@ -4,10 +4,10 @@ description: "This action pushes the API reference changes to the website."
 inputs:
   gh-app-id:
     required: true
-    description: GitHub App Client ID (pass secrets.GH_BOT_CLIENT_ID from the caller workflow).
+    description: GitHub App Client ID (pass secrets.RELEASE_APP_CLIENT_ID from the caller workflow).
   gh-app-private-key:
     required: true
-    description: GitHub App private key (pass secrets.GH_BOT_PRIVATE_KEY from the caller workflow).
+    description: GitHub App private key (pass secrets.RELEASE_APP_PRIVATE_KEY from the caller workflow).
 
 runs:
   using: composite
@@ -19,6 +19,7 @@ runs:
         private-key: ${{ inputs.gh-app-private-key }}
         owner: kestra-io
         repositories: docs
+        permission-contents: write
 
     - name: Checkout - Docs
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
