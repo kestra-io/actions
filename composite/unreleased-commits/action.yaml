@@ -2,9 +2,14 @@ name: 'Unreleased Commits'
 description: 'Comment unreleased commits since latest tag'
 
 inputs:
+  github-token:
+    description: 'Token used to comment the pull request.'
+    required: false
+    default: ''
   secrets:
-    description: 'Secrets passed as toJSON'
-    required: true
+    description: 'Every secret passed as toJSON. Legacy fallback for GITHUB_TOKEN when github-token is not given.'
+    required: false
+    default: '{}'
 
 runs:
   using: composite
@@ -13,7 +18,7 @@ runs:
       uses: kestra-io/actions/actions/comment-update@main
       continue-on-error: true
       with:
-        github-token: ${{ fromJson(inputs.secrets).GITHUB_TOKEN }}
+        github-token: ${{ inputs.github-token || fromJSON(inputs.secrets).GITHUB_TOKEN }}
         title: "🔁 Unreleased Commits"
         title-summary: "{% if unreleased %}{{ unreleased.commits | length }} commits{% endif %}"
         result: "{% if unreleased %}{% if unreleased.commits | length == 0 %}success{% elif unreleased.commits | length > 2 %}warning{% else %}success{% endif %}{% endif %}"
