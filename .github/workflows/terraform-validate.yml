@@ -1,0 +1,83 @@
+name: Terraform validate
+
+# terraform fmt -check and terraform validate on one Terraform root, so each infra repository calls one workflow
+# instead of repeating the steps. No backend, no cloud credentials: init only downloads provider schemas, it never
+# touches the state, GCP, Kubernetes or ArgoCD.
+#
+# The Terraform version is read from .tool-versions (working directory first, then repository root) unless the
+# caller sets terraform-version, so CI runs the version the repository already pins for local use.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: "Terraform root to check, relative to the repository root. fmt -check is recursive from there"
+        required: false
+        type: string
+        default: 'terraform'
+      terraform-version:
+        description: "Terraform version to install. Empty reads the terraform entry of .tool-versions"
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: fmt + validate
+    # Same rule as security-scan.yml: fixed per repository, never a caller input.
+    runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the Terraform version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.terraform-version }}
+        run: |
+          set -euo pipefail
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
+            for file in .tool-versions "$GITHUB_WORKSPACE/.tool-versions"; do
+              if [ -f "$file" ]; then
+                version=$(awk '$1 == "terraform" { print $2; exit }' "$file")
+                [ -n "$version" ] && break
+              fi
+            done
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::No terraform-version input and no terraform entry in .tool-versions"
+            exit 1
+          fi
+          echo "Terraform $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ steps.version.outputs.version }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      # Retried: provider downloads from the registry or GitHub release assets intermittently fail.
+      - name: terraform init (no backend)
+        run: |
+          for i in 1 2 3; do
+            terraform init -backend=false -input=false && exit 0
+            echo "init failed (attempt $i), retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      - name: terraform validate
+        run: terraform validate
