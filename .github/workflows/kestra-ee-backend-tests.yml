@@ -27,6 +27,15 @@ on:
       GH_BOT_PRIVATE_KEY:
         description: 'GitHub App private key, used for the OSS ref lookups'
         required: false
+      KESTRA_CI_LICENSE_ID:
+        description: 'EE test license id, read by the application-test.yml files'
+        required: false
+      KESTRA_CI_LICENSE_FINGERPRINT:
+        description: 'EE test license fingerprint'
+        required: false
+      KESTRA_CI_LICENSE_KEY:
+        description: 'EE test license key, on a single line'
+        required: false
     inputs:
       java-version:
         description: "Java version"
@@ -175,6 +184,10 @@ jobs:
         wait: [compose]
 
       - name: Gradle - check
+        env:
+          KESTRA_CI_LICENSE_ID: ${{ secrets.KESTRA_CI_LICENSE_ID }}
+          KESTRA_CI_LICENSE_FINGERPRINT: ${{ secrets.KESTRA_CI_LICENSE_FINGERPRINT }}
+          KESTRA_CI_LICENSE_KEY: ${{ secrets.KESTRA_CI_LICENSE_KEY }}
         run: |
           if [[ -n "${{ inputs.java-options }}" ]]; then
             export _JAVA_OPTIONS="${{ inputs.java-options }}"
