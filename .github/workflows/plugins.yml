@@ -37,6 +37,13 @@ on:
         required: false
         type: string
         default: ''
+      test-secrets:
+        description: >-
+          Comma-separated names of the secrets the tests read, e.g. `HUAWEI_ACCESS_KEY,HUAWEI_SECRET_ACCESS_KEY`.
+          They are exported as environment variables of the same name; no other secret reaches the tests.
+        required: false
+        type: string
+        default: ''
       maven-repositories:
         description: >-
           Public repositories a release goes to, comma-separated: `central` (Maven Central), `kestra`
@@ -80,6 +87,14 @@ jobs:
           gradle-tracing-enabled: 'true'
           service-name: "Github Actions - ${{ github.repository }} - ${{ github.workflow }}"
 
+      # Steps cannot test a secret in `if:`, and the webhook stays out of the job environment.
+      - name: Setup - Notification targets
+        id: notify
+        shell: bash
+        env:
+          SLACK_PLUGINS_WEBHOOK_URL: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
+        run: echo "slack=$([ -n "$SLACK_PLUGINS_WEBHOOK_URL" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       # Check out
       - name: Checkout - Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,12 +133,6 @@ jobs:
           # Set up Node only for plugins that ship a UI micro-frontend (ui/package-lock.json),
           # so setup-node's npm cache doesn't fail on the majority of plugins without one.
           node-enabled: ${{ hashFiles('ui/package-lock.json') != '' }}
-
-      # Setup for setup-unit.sh, injecting secrets as env variables
-      - name: Setup - Secret to Env
-        uses: oNaiPs/secrets-to-env-action@75f319b3c8c926ac2eabcca34daa6cf531daf32f # v1.8
-        with:
-          secrets: ${{ toJSON(secrets) }}
 
       # Route Gradle Maven reads through the GCP maven-remote caching proxy (avoids Maven Central 429s)
       - name: Setup - Maven proxy
@@ -201,6 +210,28 @@ jobs:
         env:
           TOKEN: ${{ steps.git-unit-test-token.outputs.token }}
         run: echo "GIT_UNIT_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+
+      # Exports to the job environment only the secrets the caller names in `test-secrets`, for setup-unit.sh, the
+      # tests and cleanup-unit.sh. A name the repository cannot see is left out.
+      - name: Setup - Test secrets
+        if: ${{ inputs.skip-test == false && inputs.test-secrets != '' }}
+        shell: bash
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          TEST_SECRETS: ${{ inputs.test-secrets }}
+        run: |
+          for name in ${TEST_SECRETS//,/ }; do
+            if [[ ! "$name" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+              echo "::error::Invalid name '$name' in test-secrets: expected an upper-case secret name."
+              exit 1
+            fi
+            if ! value=$(jq -er --arg name "$name" '.[$name] // empty' <<< "$SECRETS"); then
+              echo "::warning::Secret '$name' from test-secrets is not visible to this repository."
+              continue
+            fi
+            delimiter="EOF_$(openssl rand -hex 16)"
+            printf '%s<<%s\n%s\n%s\n' "$name" "$delimiter" "$value" "$delimiter" >> "$GITHUB_ENV"
+          done
 
       # Setup unit tests environment
       - name: Setup - Unit test
@@ -348,7 +379,7 @@ jobs:
       # Slack on error
       - name: Slack - Notify on failure
         id: send-ci-failed
-        if: always() && env.SLACK_PLUGINS_WEBHOOK_URL != '' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
+        if: always() && steps.notify.outputs.slack == 'true' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
         uses: kestra-io/actions/composite/slack-status@main
         with:
           webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
