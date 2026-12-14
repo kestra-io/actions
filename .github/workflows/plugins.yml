@@ -58,6 +58,7 @@ permissions:
 env:
   COMPATIBILITY_JAVA_VERSION: '25'
   OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
+  GIT_UNIT_TEST_APP_ID: ${{ secrets.GIT_UNIT_TEST_APP_ID }}
 
 jobs:
   main:
@@ -181,6 +182,25 @@ jobs:
           client-id: ${{ vars.AZURE_UNIT_TEST_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_UNIT_TEST_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_UNIT_TEST_SUBSCRIPTION_ID }}
+
+      # The git plugins push to kestra-io/unit-tests; their App can only write that repository's contents, and the token expires within an hour.
+      - name: GitHub - App token for unit tests
+        id: git-unit-test-token
+        if: ${{ inputs.skip-test == false && env.GIT_UNIT_TEST_APP_ID != '' }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ env.GIT_UNIT_TEST_APP_ID }}
+          private-key: ${{ secrets.GIT_UNIT_TEST_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: unit-tests
+          permission-contents: write
+
+      - name: GitHub - Expose the unit-test token
+        if: ${{ steps.git-unit-test-token.outputs.token != '' }}
+        env:
+          TOKEN: ${{ steps.git-unit-test-token.outputs.token }}
+        run: echo "GIT_UNIT_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       # Setup unit tests environment
       - name: Setup - Unit test
