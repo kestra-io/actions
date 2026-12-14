@@ -327,7 +327,6 @@ jobs:
         if: always() && env.SLACK_PLUGINS_WEBHOOK_URL != '' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
         uses: kestra-io/actions/composite/slack-status@main
         with:
-          channel: "C09FE0QCN2E"
           webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
           suffix: ${{ inputs.kestra-version }}
           # Ludovic Dehon: only he can ask Sonatype to raise the quota
