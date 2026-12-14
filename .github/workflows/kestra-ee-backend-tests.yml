@@ -76,7 +76,6 @@ jobs:
       pull-requests: write
       id-token: write
     env:
-      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
       # to save corepack from itself
       COREPACK_INTEGRITY_KEYS: 0
       NODE_OPTIONS: "--max-old-space-size=4096" # required by kestra 1.0.X using vite and not rolldown-vite
