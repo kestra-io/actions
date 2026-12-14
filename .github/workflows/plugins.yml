@@ -80,6 +80,14 @@ jobs:
           gradle-tracing-enabled: 'true'
           service-name: "Github Actions - ${{ github.repository }} - ${{ github.workflow }}"
 
+      # Steps cannot test a secret in `if:`, and the webhook stays out of the job environment.
+      - name: Setup - Notification targets
+        id: notify
+        shell: bash
+        env:
+          SLACK_PLUGINS_WEBHOOK_URL: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
+        run: echo "slack=$([ -n "$SLACK_PLUGINS_WEBHOOK_URL" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
       # Check out
       - name: Checkout - Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -118,12 +126,6 @@ jobs:
           # Set up Node only for plugins that ship a UI micro-frontend (ui/package-lock.json),
           # so setup-node's npm cache doesn't fail on the majority of plugins without one.
           node-enabled: ${{ hashFiles('ui/package-lock.json') != '' }}
-
-      # Setup for setup-unit.sh, injecting secrets as env variables
-      - name: Setup - Secret to Env
-        uses: oNaiPs/secrets-to-env-action@75f319b3c8c926ac2eabcca34daa6cf531daf32f # v1.8
-        with:
-          secrets: ${{ toJSON(secrets) }}
 
       # Route Gradle Maven reads through the GCP maven-remote caching proxy (avoids Maven Central 429s)
       - name: Setup - Maven proxy
@@ -202,12 +204,18 @@ jobs:
           TOKEN: ${{ steps.git-unit-test-token.outputs.token }}
         run: echo "GIT_UNIT_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
-      # Setup unit tests environment
+      # Setup unit tests environment. The test secrets go only to this step, the tests and the cleanup; each repository
+      # only sees the ones scoped to it in kestra-io/infra terraform/organization.
       - name: Setup - Unit test
         if: ${{ inputs.skip-test == false }}
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
+          AZURE_APPLICATION: ${{ secrets.AZURE_APPLICATION }}
+          HUAWEI_ACCESS_KEY: ${{ secrets.HUAWEI_ACCESS_KEY }}
+          HUAWEI_SECRET_ACCESS_KEY: ${{ secrets.HUAWEI_SECRET_ACCESS_KEY }}
+          KESTRA_EE_UNIT_TEST_LICENSE_FILE: ${{ secrets.KESTRA_EE_UNIT_TEST_LICENSE_FILE }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
         run: |
           # setup-unit.sh runs docker compose, which exports its own traces whenever an OTEL endpoint is set
           unset OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
@@ -236,6 +244,11 @@ jobs:
         env:
           JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
           GITHUB_TOKEN: ${{ github.token }}
+          AZURE_APPLICATION: ${{ secrets.AZURE_APPLICATION }}
+          HUAWEI_ACCESS_KEY: ${{ secrets.HUAWEI_ACCESS_KEY }}
+          HUAWEI_SECRET_ACCESS_KEY: ${{ secrets.HUAWEI_SECRET_ACCESS_KEY }}
+          KESTRA_EE_UNIT_TEST_LICENSE_FILE: ${{ secrets.KESTRA_EE_UNIT_TEST_LICENSE_FILE }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
 
       # Cleanup unit tests environment.
       # !cancelled() (not the implicit success()) is required so teardown still runs when
@@ -247,6 +260,11 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ github.token }}
+          AZURE_APPLICATION: ${{ secrets.AZURE_APPLICATION }}
+          HUAWEI_ACCESS_KEY: ${{ secrets.HUAWEI_ACCESS_KEY }}
+          HUAWEI_SECRET_ACCESS_KEY: ${{ secrets.HUAWEI_SECRET_ACCESS_KEY }}
+          KESTRA_EE_UNIT_TEST_LICENSE_FILE: ${{ secrets.KESTRA_EE_UNIT_TEST_LICENSE_FILE }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
         run: |
           if [ -f .github/cleanup-unit.sh ]; then
             ./.github/cleanup-unit.sh
@@ -348,7 +366,7 @@ jobs:
       # Slack on error
       - name: Slack - Notify on failure
         id: send-ci-failed
-        if: always() && env.SLACK_PLUGINS_WEBHOOK_URL != '' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
+        if: always() && steps.notify.outputs.slack == 'true' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
         uses: kestra-io/actions/composite/slack-status@main
         with:
           webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
