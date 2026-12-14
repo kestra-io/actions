@@ -2,9 +2,14 @@ name: 'Report Java'
 description: 'Send Allure and Jacoco reports'
 
 inputs:
+  github-token:
+    description: 'Token used to comment the pull request.'
+    required: false
+    default: ''
   secrets:
-    description: 'Secrets passed as toJSON'
-    required: true
+    description: 'Every secret passed as toJSON. Legacy fallback for GITHUB_TOKEN when github-token is not given.'
+    required: false
+    default: '{}'
 
 runs:
   using: composite
@@ -34,7 +39,7 @@ runs:
       with:
         # Its own check run is published elsewhere, or none is wanted
         check-run: 'false'
-        github-token: ${{ fromJSON(inputs.secrets).GITHUB_TOKEN }}
+        github-token: ${{ inputs.github-token || fromJSON(inputs.secrets).GITHUB_TOKEN }}
         title: "🧪 Java Unit Tests"
         result: ${{ steps.test-report.outputs.total == '' && 'empty' || (steps.test-report.outputs.failed > 0 && 'failure' || 'success') }}
         title-summary: ${{ steps.test-report.outputs.total != '' && format('{0} failed, {1} passed, {2} skipped', steps.test-report.outputs.failed, steps.test-report.outputs.passed, steps.test-report.outputs.skipped) || '' }}
@@ -50,7 +55,7 @@ runs:
       if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false }}
       shell: bash
       env:
-        GITHUB_TOKEN: ${{ fromJSON(inputs.secrets).GITHUB_TOKEN }}
+        GITHUB_TOKEN: ${{ inputs.github-token || fromJSON(inputs.secrets).GITHUB_TOKEN }}
       run: npx --yes @kestra-io/kestra-devtools generateTestReportSummary --only-errors --ci $(pwd)
 
     # Disabled (SEC-2311): GOOGLE_SERVICE_ACCOUNT was deleted on 2026-12-09 (kestra-io/infra#290).
