@@ -30,11 +30,14 @@ on:
         default: '21'
         required: false
 
+# id-token: write lets report-java upload the Allure and Jacoco reports as internal-publisher (SEC-2311).
+# A caller that does not grant it fails at startup.
 permissions:
   contents: write
   checks: write
   actions: read
   pull-requests: write
+  id-token: write
 
 env:
   OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
