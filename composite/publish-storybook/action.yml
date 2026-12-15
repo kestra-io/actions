@@ -1,5 +1,11 @@
 name: 'Publish Storybook'
-description: 'Build a Storybook and publish it to the internal GCS bucket, on the main branches only'
+description: >-
+  Build a Storybook and publish it to the internal GCS bucket, on the main branches only.
+
+  Authentication (SEC-2311): Workload Identity Federation with the internal-publisher service
+  account, when the job can mint a GitHub OIDC token (the caller grants `id-token: write`).
+  Without one, publishing is skipped. The credentials only reach the upload step: they are not
+  exported to the job, so the Application Default Credentials of the other steps stay untouched.
 
 inputs:
   working-directory:
@@ -10,10 +16,15 @@ inputs:
     description: 'Path inside the bucket, e.g. "kestra-io/kestra/storybook/ui"; index.html ends up at its root'
     required: true
 
-  google-service-account:
-    description: 'Google service account credentials JSON, publishing is skipped when empty'
+  workload-identity-provider:
+    description: 'GCP Workload Identity Federation provider.'
     required: false
-    default: ''
+    default: 'projects/956000344026/locations/global/workloadIdentityPools/github/providers/github'
+
+  service-account:
+    description: 'Service account impersonated through Workload Identity Federation, allowed to write the bucket.'
+    required: false
+    default: 'internal-publisher@kestra-dev.iam.gserviceaccount.com'
 
   bucket:
     description: 'Target GCS bucket'
@@ -23,26 +34,45 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Storybook - Check OIDC availability
+      id: gcp-check
+      shell: bash
+      run: |
+        # ACTIONS_ID_TOKEN_REQUEST_URL is only set when the job is granted `id-token: write`.
+        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "oidc=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "oidc=false" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Storybook::no id-token: write granted, Storybook is not published"
+        fi
+
     - name: Storybook - Build
-      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.google-service-account != '' }}
+      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.gcp-check.outputs.oidc == 'true' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       run: npm run build-storybook -- --output-dir storybook-static
 
-    - name: Storybook - GCP auth
-      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.google-service-account != '' }}
+    - name: Storybook - GCP auth with internal-publisher (Workload Identity Federation)
+      id: gcp-wif
+      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.gcp-check.outputs.oidc == 'true' }}
       uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
       with:
-        credentials_json: '${{ inputs.google-service-account }}'
+        token_format: 'access_token'
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ inputs.service-account }}
+        # Do not clobber the job's Application Default Credentials.
+        export_environment_variables: false
+        create_credentials_file: false
 
     - name: Storybook - Setup Cloud SDK
-      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.google-service-account != '' }}
+      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.gcp-check.outputs.oidc == 'true' }}
       uses: 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db' # v3.0.1
 
     - name: Storybook - Upload
-      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && inputs.google-service-account != '' }}
+      if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.gcp-check.outputs.oidc == 'true' }}
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
+        CLOUDSDK_AUTH_ACCESS_TOKEN: ${{ steps.gcp-wif.outputs.access_token }}
         TARGET: gs://${{ inputs.bucket }}/${{ inputs.destination }}
       run: gcloud storage rsync --recursive --delete-unmatched-destination-objects storybook-static "$TARGET"
