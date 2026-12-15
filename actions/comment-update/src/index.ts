@@ -25,6 +25,7 @@ class CommentUpdate {
     private readonly template: string;
     private readonly fetchArtifact: boolean;
     private readonly addSummary: boolean;
+    private readonly collapsed: boolean;
     private readonly files: string[];
     private readonly nunjucks: nunjucks.Environment;
     private readonly owner: string;
@@ -47,6 +48,7 @@ class CommentUpdate {
         this.template = core.getInput('template');
         this.fetchArtifact = core.getBooleanInput('fetch-artifact');
         this.addSummary = core.getBooleanInput('add-summary');
+        this.collapsed = core.getBooleanInput('collapsed');
         this.files = core.getMultilineInput('files');
         this.fetchUnreleasedCommits = core.getBooleanInput('fetch-unreleased-commits');
         this.checkRun = core.getBooleanInput('check-run');
@@ -172,7 +174,7 @@ class CommentUpdate {
 
     _sectionContent(content: string): string {
         // The summary text stays outside <b>, so only the title and result emoji are bold
-        let section = `<details>\n<summary><b>${this.boldTitle}</b>${this.summarySuffix}</summary>\n\n<blockquote>\n\n${content}\n\n</blockquote>\n\n</details>\n`
+        let section = `<details${this.collapsed ? '' : ' open'}>\n<summary><b>${this.boldTitle}</b>${this.summarySuffix}</summary>\n\n<blockquote>\n\n${content}\n\n</blockquote>\n\n</details>\n`
 
         if (content.trim().length == 0) {
             section = "";
