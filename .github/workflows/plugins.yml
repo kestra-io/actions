@@ -376,6 +376,13 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Last PR comment section, so the alert stays at the bottom
+      - name: Publish - Jar size alert for PR only
+        uses: kestra-io/actions/composite/jar-size-alert@main
+        if: ${{ inputs.generate-shadowjar == true && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       # Slack on error
       - name: Slack - Notify on failure
         id: send-ci-failed

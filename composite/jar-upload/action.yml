@@ -29,7 +29,12 @@ runs:
         check-run: 'false'
         github-token: ${{ inputs.github-token || fromJSON(inputs.secrets).GITHUB_TOKEN }}
         title: "📦 Artifacts"
-        title-summary: "1 jar"
+        title-summary: |
+          {%- set total = 0 -%}
+          {%- for artifact in artifacts -%}
+          {%- if artifact.name == 'jar' -%}{%- set total = total + artifact.size_in_bytes -%}{%- endif -%}
+          {%- endfor -%}
+          1 jar{% if total > 0 %} - {{ total | prettySize }}{% endif %}
         fetch-artifact: 'true'
         add-summary: 'false'
         template: |

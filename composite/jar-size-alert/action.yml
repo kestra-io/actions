@@ -1,0 +1,34 @@
+name: 'Jar Size Alert'
+description: 'Comments a warning on the pull request when the jar uploaded by jar-upload is bigger than the limit, and removes it once it is not'
+
+inputs:
+  github-token:
+    description: 'Token used to comment the pull request.'
+    required: true
+  max-size-mb:
+    description: 'Size in MB above which the warning is shown.'
+    required: false
+    default: '50'
+
+runs:
+  using: composite
+  steps:
+    - name: Artifacts - Comment pull request
+      uses: kestra-io/actions/actions/comment-update@main
+      continue-on-error: true
+      with:
+        check-run: 'false'
+        github-token: ${{ inputs.github-token }}
+        title: "Plugin size"
+        result: warning
+        collapsed: 'false'
+        fetch-artifact: 'true'
+        add-summary: 'false'
+        template: |
+          {%- set total = 0 -%}
+          {%- for artifact in artifacts -%}
+          {%- if artifact.name == 'jar' -%}{%- set total = total + artifact.size_in_bytes -%}{%- endif -%}
+          {%- endfor -%}
+          {%- if total > ${{ inputs.max-size-mb }} * 1024 * 1024 %}
+          The plugin jar is **{{ total | prettySize }}**, above the ${{ inputs.max-size-mb }} MB limit. It is copied into the Kestra Docker image, so check for dependencies that are already provided by Kestra or that the plugin does not need.
+          {% endif -%}

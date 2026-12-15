@@ -55,6 +55,11 @@ inputs:
     required: false
     default: 'true'
 
+  collapsed:
+    description: Does the section start collapsed in the comment. Set to false for a section that has to be seen without a click, such as an alert
+    required: false
+    default: 'true'
+
   files:
     description: The files to inject as data in the template
     required: false

@@ -40733,6 +40733,7 @@ class CommentUpdate {
   template;
   fetchArtifact;
   addSummary;
+  collapsed;
   files;
   nunjucks;
   owner;
@@ -40751,6 +40752,7 @@ class CommentUpdate {
     this.template = getInput("template");
     this.fetchArtifact = getBooleanInput("fetch-artifact");
     this.addSummary = getBooleanInput("add-summary");
+    this.collapsed = getBooleanInput("collapsed");
     this.files = getMultilineInput("files");
     this.fetchUnreleasedCommits = getBooleanInput("fetch-unreleased-commits");
     this.checkRun = getBooleanInput("check-run");
@@ -40845,7 +40847,7 @@ ${JSON.stringify(data, void 0, 2)}`);
     return summary.trim() ? ` (${summary.trim()})` : "";
   }
   _sectionContent(content) {
-    let section = `<details>
+    let section = `<details${this.collapsed ? "" : " open"}>
 <summary><b>${this.boldTitle}</b>${this.summarySuffix}</summary>
 
 <blockquote>
