@@ -20,6 +20,13 @@ inputs:
     description: 'Read-only service account impersonated through Workload Identity Federation.'
     required: false
     default: 'ci-reader@kestra-dev.iam.gserviceaccount.com'
+  export-credentials:
+    description: >-
+      Also export ci-reader as the job's Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS),
+      for builds that read the private artifactregistry:// repositories through the Artifact Registry
+      Gradle plugin. Off by default: leaves GOOGLE_APPLICATION_CREDENTIALS untouched.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -47,7 +54,14 @@ runs:
         # Do not clobber GOOGLE_APPLICATION_CREDENTIALS: callers set it to a different
         # (unit-test) service account for their own build/test steps.
         export_environment_variables: false
-        create_credentials_file: false
+        create_credentials_file: ${{ inputs.export-credentials == 'true' }}
+
+    - name: GCP - Export ci-reader as Application Default Credentials
+      if: ${{ inputs.export-credentials == 'true' && steps.gcp-wif.outputs.credentials_file_path != '' }}
+      shell: bash
+      env:
+        CREDENTIALS_FILE_PATH: ${{ steps.gcp-wif.outputs.credentials_file_path }}
+      run: echo "GOOGLE_APPLICATION_CREDENTIALS=${CREDENTIALS_FILE_PATH}" >> "$GITHUB_ENV"
 
     - name: Setup - Gradle maven-remote init script
       if: ${{ steps.gcp-wif.outputs.access_token != '' }}
