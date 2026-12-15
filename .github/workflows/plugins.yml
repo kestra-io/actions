@@ -134,9 +134,13 @@ jobs:
           # so setup-node's npm cache doesn't fail on the majority of plugins without one.
           node-enabled: ${{ hashFiles('ui/package-lock.json') != '' }}
 
-      # Route Gradle Maven reads through the GCP maven-remote caching proxy (avoids Maven Central 429s)
+      # Route Gradle Maven reads through the GCP maven-remote caching proxy (avoids Maven Central 429s).
+      # export-credentials: the artifactregistry:// repositories of EE plugins (kestra-host/maven) read through ADC.
+      # The unit-test and release-publisher auth steps below override it when they run.
       - name: Setup - Maven proxy
         uses: kestra-io/actions/composite/kestra-ee/setup-maven-proxy@main
+        with:
+          export-credentials: 'true'
 
       - name: GCP - Auth for unit tests (Workload Identity Federation)
         if: ${{ inputs.skip-test == false && vars.GCP_UNIT_TEST_SERVICE_ACCOUNT != '' }}
