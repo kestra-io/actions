@@ -19,8 +19,7 @@ runs:
       with:
         check-run: 'false'
         github-token: ${{ inputs.github-token }}
-        title: "Plugin size"
-        result: warning
+        title: "⚠️ Plugin size"
         collapsed: 'false'
         fetch-artifact: 'true'
         add-summary: 'false'
