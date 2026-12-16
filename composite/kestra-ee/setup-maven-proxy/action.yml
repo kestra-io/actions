@@ -61,7 +61,24 @@ runs:
       shell: bash
       env:
         CREDENTIALS_FILE_PATH: ${{ steps.gcp-wif.outputs.credentials_file_path }}
-      run: echo "GOOGLE_APPLICATION_CREDENTIALS=${CREDENTIALS_FILE_PATH}" >> "$GITHUB_ENV"
+      run: |
+        {
+          echo "GOOGLE_APPLICATION_CREDENTIALS=${CREDENTIALS_FILE_PATH}"
+          echo "KESTRA_CI_READER_CREDENTIALS=${CREDENTIALS_FILE_PATH}"
+        } >> "$GITHUB_ENV"
+        # ci-reader is for resolving dependencies only: the test JVM must not see it, unless a
+        # unit-test auth step has since replaced GOOGLE_APPLICATION_CREDENTIALS with its own account.
+        mkdir -p ~/.gradle/init.d
+        cat > ~/.gradle/init.d/ci-reader-credentials.gradle << 'EOF'
+        def ciReader = System.getenv("KESTRA_CI_READER_CREDENTIALS")
+        if (ciReader && System.getenv("GOOGLE_APPLICATION_CREDENTIALS") == ciReader) {
+            allprojects {
+                tasks.withType(Test).configureEach {
+                    environment.remove("GOOGLE_APPLICATION_CREDENTIALS")
+                }
+            }
+        }
+        EOF
 
     - name: Setup - Gradle maven-remote init script
       if: ${{ steps.gcp-wif.outputs.access_token != '' }}
