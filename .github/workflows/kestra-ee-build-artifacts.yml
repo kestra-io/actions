@@ -136,10 +136,18 @@ jobs:
       - name: Gradle - Build jars
         run: |
           cd kestra-ee
+          # 1.3 and earlier also wire the UI build into Gradle (:ui-ee:assembleFrontend). The steps
+          # above already built it into webserver-ee, and a second vite build (~4 GB of heap) running
+          # beside the parallel Java compilation exhausts the 8 GB runner. develop has no ui-ee
+          # Gradle project, so there is nothing to skip there.
+          SKIP_UI=()
+          if [ -f ui-ee/build.gradle ]; then
+            SKIP_UI=(-x :ui-ee:assembleFrontend)
+          fi
           if [ "${{ steps.cloud-ee.outputs.exists }}" == "true" ]; then
-            ./gradlew executableJar :cloud-ee:shadowJar --parallel --console=plain
+            ./gradlew executableJar :cloud-ee:shadowJar "${SKIP_UI[@]}" --parallel --console=plain
           else
-            ./gradlew executableJar --parallel --console=plain
+            ./gradlew executableJar "${SKIP_UI[@]}" --parallel --console=plain
           fi
 
       - name: SBOM - Generate
