@@ -31,6 +31,11 @@ inputs:
     required: false
     default: ''
 
+  status:
+    description: "Status to report. Defaults to this job's own status; a job that reports on other jobs passes theirs."
+    required: false
+    default: ''
+
 runs:
   using: composite
   steps:
@@ -66,9 +71,9 @@ runs:
         username: GitHub Actions
         icon_emoji: ':github-actions:'
         channel: "${{ inputs.channel }}"
-        text: "${{ steps.mention.outputs.mention && format('{0} ', steps.mention.outputs.mention) || '' }}<${{ github.event.repository.html_url }}|[${{ github.event.repository.full_name }}]> *${{ github.workflow }}${{ inputs.suffix && format(' ({0})', inputs.suffix) || '' }}* ended with status `${{ job.status }}`${{ inputs.extra-text && format(' — {0}', inputs.extra-text) || '' }}"
+        text: "${{ steps.mention.outputs.mention && format('{0} ', steps.mention.outputs.mention) || '' }}<${{ github.event.repository.html_url }}|[${{ github.event.repository.full_name }}]> *${{ github.workflow }}${{ inputs.suffix && format(' ({0})', inputs.suffix) || '' }}* ended with status `${{ (inputs.status || job.status) }}`${{ inputs.extra-text && format(' — {0}', inputs.extra-text) || '' }}"
         attachments:
-          - color: "${{ job.status == 'success' && '#388E3C' || '#D32F2F' }}"
+          - color: "${{ (inputs.status || job.status) == 'success' && '#388E3C' || '#D32F2F' }}"
             blocks:
               - type: actions
                 elements:
