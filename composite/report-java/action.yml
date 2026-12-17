@@ -68,7 +68,9 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github-token || fromJSON(inputs.secrets).GITHUB_TOKEN }}
-      run: npx --yes @kestra-io/kestra-devtools generateTestReportSummary --only-errors --ci $(pwd)
+      # Run outside the workspace: npx would otherwise resolve the package from a node_modules or .npmrc in the workspace.
+      working-directory: ${{ runner.temp }}
+      run: npx --yes @kestra-io/kestra-devtools generateTestReportSummary --only-errors --ci "$GITHUB_WORKSPACE"
 
     # GCP (SEC-2311): internal-publisher through Workload Identity Federation, when the job can mint a
     # GitHub OIDC token (the caller grants `id-token: write`). The token is only handed to the upload
