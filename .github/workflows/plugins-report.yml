@@ -42,7 +42,7 @@ jobs:
           name: test-reports
 
       - name: Report - Java
-        uses: kestra-io/actions/composite/report-java@main
+        uses: kestra-io/actions/composite/report-java@ci/split-plugin-jobs
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dependency-graph: 'false'
@@ -62,7 +62,7 @@ jobs:
             component=plugin
 
       - name: Publish - Jar artifacts for PR only
-        uses: kestra-io/actions/composite/jar-upload@main
+        uses: kestra-io/actions/composite/jar-upload@ci/split-plugin-jobs
         if: ${{ inputs.generate-shadowjar == true && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
