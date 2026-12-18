@@ -1,0 +1,163 @@
+name: Plugin publish
+
+# Called by plugins.yml once its test job has passed, on main, master and release tags. Publishes the plugin, creates
+# the GitHub release and indexes it. release-publisher trusts this file, not plugins.yml, and the publishing secrets
+# are only passed here, so the test job never holds them. The build is compiled again here without running the tests.
+on:
+  workflow_call:
+    inputs:
+      sonatype-publish:
+        description: "Publish to Maven Central (true) or to the private Artifact Registry (false)"
+        required: false
+        type: boolean
+        default: true
+      java-version:
+        description: "Java version"
+        required: false
+        type: string
+        default: '21'
+      kestra-version:
+        description: "Kestra core version to build against (overrides gradle.properties)"
+        required: false
+        type: string
+        default: ''
+      skip-indexing:
+        description: "Skip the plugin release indexing"
+        required: false
+        type: boolean
+        default: false
+      maven-repositories:
+        description: "Public repositories a release goes to: central, kestra, or both"
+        required: false
+        type: string
+        default: 'central'
+    secrets:
+      SONATYPE_USER:
+        required: false
+      SONATYPE_PASSWORD:
+        required: false
+      SONATYPE_GPG_KEYID:
+        required: false
+      SONATYPE_GPG_PASSWORD:
+        required: false
+      SONATYPE_GPG_FILE:
+        required: false
+      SLACK_RELEASES_WEBHOOK_URL:
+        required: false
+      KESTRA_WEBHOOK_URL_PLUGIN_RELEASE_INDEX:
+        required: false
+    outputs:
+      limit-reached:
+        description: "'true' when Maven Central rejected the release because of its monthly size limit"
+        value: ${{ jobs.publish.outputs.limit-reached }}
+
+env:
+  COMPATIBILITY_JAVA_VERSION: '25'
+
+jobs:
+  publish:
+    runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      actions: read
+      packages: read
+      id-token: write
+    outputs:
+      limit-reached: ${{ steps.publish-java.outputs.limit-reached }}
+    steps:
+      - name: Checkout - Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          submodules: true
+
+      # Avoid duplicate publishing on release commits:
+      # when a main/master push points to a release tag, only the tag workflow should publish.
+      - name: Publish - Guard
+        id: publish-guard
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "should-publish=true" >> "$GITHUB_OUTPUT"
+            echo "Publish enabled: tag run (${GITHUB_REF})."
+            exit 0
+          fi
+
+          RELEASE_TAGS="$(git tag --points-at HEAD | grep -E '^v[0-9]' || true)"
+          if [[ -n "${RELEASE_TAGS}" ]]; then
+            echo "should-publish=false" >> "$GITHUB_OUTPUT"
+            echo "Publish disabled on branch run because HEAD is already tagged:"
+            echo "${RELEASE_TAGS}"
+          else
+            echo "should-publish=true" >> "$GITHUB_OUTPUT"
+            echo "Publish enabled: branch run with non-tagged HEAD."
+          fi
+
+      # The same build settings as the test job, so the published jar is the one that was tested.
+      - name: Setup - Patch Gradle JVM args
+        shell: bash
+        run: |
+          if ! grep -q "^org.gradle.jvmargs=" gradle.properties; then
+            printf "\norg.gradle.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=512m\n" >> gradle.properties
+          fi
+
+      - name: Setup - Override Kestra version
+        if: ${{ inputs.kestra-version != '' }}
+        shell: bash
+        run: sed -i "s/^kestraVersion=.*/kestraVersion=${{ inputs.kestra-version }}/" gradle.properties
+
+      - name: Setup - Override Java version
+        if: ${{ startsWith(inputs.kestra-version, '2.') }}
+        shell: bash
+        run: find . -name "build.gradle" -exec sed -i "s/JavaVersion\.VERSION_21/JavaVersion.VERSION_${{ env.COMPATIBILITY_JAVA_VERSION }}/g" {} +
+
+      - name: Setup - Build
+        uses: kestra-io/actions/composite/setup-build@main
+        with:
+          java-enabled: true
+          java-version: ${{ startsWith(inputs.kestra-version, '2.') && env.COMPATIBILITY_JAVA_VERSION || inputs.java-version }}
+          node-enabled: ${{ hashFiles('ui/package-lock.json') != '' }}
+
+      - name: Setup - Maven proxy
+        uses: kestra-io/actions/composite/kestra-ee/setup-maven-proxy@main
+        with:
+          export-credentials: 'true'
+
+      # Application Default Credentials for the private release publish (the artifactregistry Gradle plugin reads them).
+      - name: GCP - Auth with release-publisher (Workload Identity Federation)
+        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
+        if: ${{ inputs.sonatype-publish == false && steps.publish-guard.outputs.should-publish == 'true' }}
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: release-publisher@kestra-dev.iam.gserviceaccount.com
+
+      - name: Publish - Java
+        id: publish-java
+        uses: kestra-io/actions/composite/publish-java@main
+        if: ${{ steps.publish-guard.outputs.should-publish == 'true' }}
+        with:
+          sonatype-user: ${{ secrets.SONATYPE_USER }}
+          sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
+          sonatype-gpg-keyid: ${{ secrets.SONATYPE_GPG_KEYID }}
+          sonatype-gpg-password: ${{ secrets.SONATYPE_GPG_PASSWORD }}
+          sonatype-gpg-file: ${{ secrets.SONATYPE_GPG_FILE }}
+          is-private: ${{ inputs.sonatype-publish == false }}
+          maven-repositories: ${{ inputs.maven-repositories }}
+
+      - name: GitHub - Create release
+        uses: kestra-io/actions/composite/github-release@main
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          announce-slack: 'false'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_RELEASES_WEBHOOK_URL: ${{ secrets.SLACK_RELEASES_WEBHOOK_URL }}
+
+      - name: Index release
+        uses: kestra-io/actions/composite/plugin-release-index@main
+        if: ${{ startsWith(github.ref, 'refs/tags/v') && inputs.skip-indexing == false }}
+        with:
+          webhookUrl: "${{ secrets.KESTRA_WEBHOOK_URL_PLUGIN_RELEASE_INDEX }}"

@@ -10,11 +10,16 @@ inputs:
     description: 'Every secret passed as toJSON. Legacy fallback for GITHUB_TOKEN when github-token is not given.'
     required: false
     default: '{}'
+  upload:
+    description: "Upload the jar. 'false' only comments, for a caller whose jar was uploaded by an earlier job of the run."
+    required: false
+    default: 'true'
 
 runs:
   using: composite
   steps:
     - name: Artifacts - Upload JAR
+      if: ${{ inputs.upload == 'true' }}
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
         name: jar

@@ -52,8 +52,8 @@ on:
         type: string
         default: 'central'
 
-# id-token: write lets the Maven proxy read as ci-reader, and a private release publish as release-publisher, through
-# Workload Identity Federation (SEC-2311). A caller that does not grant it fails at startup.
+# The most any job below gets; each job narrows it. id-token: write is for Workload Identity Federation (SEC-2311).
+# A caller that does not grant these fails at startup.
 permissions:
   contents: write
   checks: write
@@ -68,8 +68,16 @@ env:
   GIT_UNIT_TEST_APP_ID: ${{ secrets.GIT_UNIT_TEST_APP_ID }}
 
 jobs:
+  # Runs the plugin's code (build scripts, tests and their dependencies), so it holds only what the tests need: a
+  # read-only token, the test logins and the secrets named in test-secrets. Publishing, reports and notifications
+  # run in the jobs below, from their own workflow files where they need a publishing identity.
   main:
     runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      id-token: write
     steps:
       # Setup OpenTelemetry: root span context, background host-metrics collector, and a
       # Gradle init script that emits a span per task and per JUnit test (nested under the
@@ -86,14 +94,6 @@ jobs:
           host-metrics-enabled: 'true'
           gradle-tracing-enabled: 'true'
           service-name: "Github Actions - ${{ github.repository }} - ${{ github.workflow }}"
-
-      # Steps cannot test a secret in `if:`, and the webhook stays out of the job environment.
-      - name: Setup - Notification targets
-        id: notify
-        shell: bash
-        env:
-          SLACK_PLUGINS_WEBHOOK_URL: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
-        run: echo "slack=$([ -n "$SLACK_PLUGINS_WEBHOOK_URL" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       # Check out
       - name: Checkout - Repository
@@ -216,20 +216,30 @@ jobs:
         run: echo "GIT_UNIT_TEST_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       # Exports to the job environment only the secrets the caller names in `test-secrets`, for setup-unit.sh, the
-      # tests and cleanup-unit.sh. A name the repository cannot see is left out.
+      # tests and cleanup-unit.sh. Each secret is referenced by its literal name: with toJSON(secrets) or a computed
+      # name, GitHub hands the job every secret the repository can see. A test secret is restricted to the plugins
+      # that use it, so the others get it empty. A new one is added here.
       - name: Setup - Test secrets
         if: ${{ inputs.skip-test == false && inputs.test-secrets != '' }}
         shell: bash
         env:
-          SECRETS: ${{ toJSON(secrets) }}
           TEST_SECRETS: ${{ inputs.test-secrets }}
+          AZURE_APPLICATION: ${{ secrets.AZURE_APPLICATION }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HUAWEI_ACCESS_KEY: ${{ secrets.HUAWEI_ACCESS_KEY }}
+          HUAWEI_SECRET_ACCESS_KEY: ${{ secrets.HUAWEI_SECRET_ACCESS_KEY }}
+          KESTRA_EE_UNIT_TEST_LICENSE_FILE: ${{ secrets.KESTRA_EE_UNIT_TEST_LICENSE_FILE }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
         run: |
+          known=" AZURE_APPLICATION GEMINI_API_KEY HUAWEI_ACCESS_KEY HUAWEI_SECRET_ACCESS_KEY KESTRA_EE_UNIT_TEST_LICENSE_FILE OPENAI_API_KEY SLACK_BOT_TOKEN "
           for name in ${TEST_SECRETS//,/ }; do
-            if [[ ! "$name" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
-              echo "::error::Invalid name '$name' in test-secrets: expected an upper-case secret name."
+            if [[ "$known" != *" $name "* ]]; then
+              echo "::error::'$name' in test-secrets is not a known test secret: add it to the 'Setup - Test secrets' step of kestra-io/actions plugins.yml."
               exit 1
             fi
-            if ! value=$(jq -er --arg name "$name" '.[$name] // empty' <<< "$SECRETS"); then
+            value="${!name}"
+            if [ -z "$value" ]; then
               echo "::warning::Secret '$name' from test-secrets is not visible to this repository."
               continue
             fi
@@ -287,148 +297,141 @@ jobs:
             ./.github/cleanup-unit.sh
           fi
 
-      # Avoid duplicate publishing on release commits:
-      # when a main/master push points to a release tag, only the tag workflow should publish.
-      - name: Publish - Guard
-        id: publish-guard
-        if: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "should-publish=true" >> "$GITHUB_OUTPUT"
-            echo "Publish enabled: tag run (${GITHUB_REF})."
-            exit 0
-          fi
-
-          RELEASE_TAGS="$(git tag --points-at HEAD | grep -E '^v[0-9]' || true)"
-          if [[ -n "${RELEASE_TAGS}" ]]; then
-            echo "should-publish=false" >> "$GITHUB_OUTPUT"
-            echo "Publish disabled on branch run because HEAD is already tagged:"
-            echo "${RELEASE_TAGS}"
-          else
-            echo "should-publish=true" >> "$GITHUB_OUTPUT"
-            echo "Publish enabled: branch run with non-tagged HEAD."
-          fi
-
-      # Application Default Credentials for the private release publish (the artifactregistry Gradle plugin reads them).
-      - name: GCP - Auth with release-publisher (Workload Identity Federation)
-        uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
-        if: ${{ inputs.sonatype-publish == false && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') && steps.publish-guard.outputs.should-publish == 'true' }}
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: release-publisher@kestra-dev.iam.gserviceaccount.com
-
-      # Publish
-      - name: Publish - Java
-        id: publish-java
-        uses: kestra-io/actions/composite/publish-java@main
-        if: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') && steps.publish-guard.outputs.should-publish == 'true' }}
-        with:
-          sonatype-user: ${{ secrets.SONATYPE_USER }}
-          sonatype-password: ${{ secrets.SONATYPE_PASSWORD }}
-          sonatype-gpg-keyid: ${{ secrets.SONATYPE_GPG_KEYID }}
-          sonatype-gpg-password: ${{ secrets.SONATYPE_GPG_PASSWORD }}
-          sonatype-gpg-file: ${{ secrets.SONATYPE_GPG_FILE }}
-          is-private: ${{ inputs.sonatype-publish == false }}
-          maven-repositories: ${{ inputs.maven-repositories }}
-
-      # Upload JAR for PR
-      - name: Publish - Jar artifacts for PR only
-        uses: kestra-io/actions/composite/jar-upload@main
-        if: ${{ inputs.generate-shadowjar == true && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # GitHub Release
-      - name: GitHub - Create release
-        uses: kestra-io/actions/composite/github-release@main
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        with:
-          announce-slack: 'false'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SLACK_RELEASES_WEBHOOK_URL: ${{ secrets.SLACK_RELEASES_WEBHOOK_URL }}
-
-      # Report Java
-      - name: Report - Java
-        uses: kestra-io/actions/composite/report-java@main
-        if: ${{ !cancelled() && inputs.skip-test == false }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # Coverage
-      - name: Coverage - Report
-        if: ${{ !cancelled() && env.OTLP_ENDPOINT != '' && inputs.skip-test == false }}
-        continue-on-error: true
-        uses: kestra-io/actions/composite/report-coverage@main
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          coverage-files: '**/build/reports/jacoco/**/*.xml'
-          component: plugin
-          base-branch: ${{ github.event.repository.default_branch }}
-          elastic-endpoint: ${{ secrets.OTLP_ENDPOINT }}
-          elastic-headers: "${{ secrets.OTLP_HEADERS }}"
-          metadata: |
-            component=plugin
-
-      # Unreleased commits since latest release
-      - name: Unreleased Commits - Comment pull request
-        uses: kestra-io/actions/composite/unreleased-commits@main
-        if: ${{ github.event_name == 'pull_request' }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # Last PR comment section, so the alert stays at the bottom
-      - name: Publish - Jar size alert for PR only
-        uses: kestra-io/actions/composite/jar-size-alert@main
-        if: ${{ inputs.generate-shadowjar == true && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      # Slack on error
-      - name: Slack - Notify on failure
-        id: send-ci-failed
-        if: always() && steps.notify.outputs.slack == 'true' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && job.status == 'failure'
-        uses: kestra-io/actions/composite/slack-status@main
-        with:
-          webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
-          suffix: ${{ inputs.kestra-version }}
-          # Ludovic Dehon: only he can ask Sonatype to raise the quota
-          extra-text: ${{ steps.publish-java.outputs.limit-reached == 'true' && '<@U01JA8ZTC07> Maven Central monthly release size limit reached, nothing was published. Needs a Sonatype quota increase, then re-run.' || '' }}
-
-      # Allure report permissions
+      # The test containers may leave the Allure results owned by root, and the upload below has to read them.
+      # The marker at the root keeps the artifact rooted at the workspace, so build/... paths come back as they were.
       - name: Allure report permissions
         if: ${{ !cancelled() && inputs.skip-test == false }}
         shell: bash
         run: |
-          REPORT_DIR="build/reports/allure"
-
-          # Check if the Allure report directory actually exists before attempting chown.
-          # This prevents the "No such file or directory" error (EACCES context).
-          if [ -d "$REPORT_DIR" ]; then
-            echo "🔧 Fixing permissions for Allure report directory: $REPORT_DIR"
-            # Use chown to transfer ownership from 'root' (often the case after Docker build)
-            # to the GitHub Actions runner user, solving the EACCES error during 'unlink'.
-            sudo chown -R $(whoami) "$REPORT_DIR"
-          else
-            echo "ℹ️ Allure report directory $REPORT_DIR not found. Skipping chown."
+          if [ -d build/allure-results ]; then
+            sudo chown -R "$(whoami)" build/allure-results
           fi
+          touch test-reports.marker
 
-      # Index release
-      - name: Index release
-        uses: kestra-io/actions/composite/plugin-release-index@main
-        # We trigger the plugin release index only for NON SNAPSHOT version thus the if:
-        if: ${{ (startsWith(github.ref, 'releases/v') || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/')  && inputs.skip-indexing == false }}
+      # Handed to the report job, which publishes them without running the plugin's code.
+      - name: Upload - Test reports
+        if: ${{ !cancelled() && inputs.skip-test == false }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          webhookUrl: "${{ secrets.KESTRA_WEBHOOK_URL_PLUGIN_RELEASE_INDEX }}"
+          name: test-reports
+          path: |
+            test-reports.marker
+            **/build/test-results/
+            **/build/allure-results/
+            **/build/reports/jacoco/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload - Jar for PR only
+        if: ${{ inputs.generate-shadowjar == true && inputs.skip-test == false && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: jar
+          path: "**/build/libs/*.jar"
+          retention-days: 7
+
+  report:
+    needs: [main]
+    if: ${{ !cancelled() && inputs.skip-test == false }}
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+      id-token: write
+    uses: ./.github/workflows/plugins-report.yml
+    with:
+      generate-shadowjar: ${{ inputs.generate-shadowjar }}
+    secrets:
+      OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
+      OTLP_HEADERS: ${{ secrets.OTLP_HEADERS }}
+
+  # Feeds Dependabot alerts. Resolving the dependencies runs the plugin's build scripts, so it gets a job of its own
+  # with nothing but the token that submits the graph.
+  dependency-graph:
+    needs: [main]
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.kestra-version == '' }}
+    runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout - Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - name: Setup - Build
+        uses: kestra-io/actions/composite/setup-build@main
+        with:
+          java-enabled: true
+          java-version: ${{ inputs.java-version }}
+
+      - name: Setup - Maven proxy
+        uses: kestra-io/actions/composite/kestra-ee/setup-maven-proxy@main
+        with:
+          export-credentials: 'true'
+
+      - name: Java - Gradle dependency graph
+        uses: gradle/actions/dependency-submission@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        continue-on-error: true
+        env:
+          JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
+
+  # A release-publisher token can only be minted from plugins-publish.yml, so the test job above cannot get one.
+  publish:
+    needs: [main]
+    if: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && startsWith(github.repository, 'kestra-io/') }}
+    permissions:
+      contents: write
+      actions: read
+      packages: read
+      id-token: write
+    uses: ./.github/workflows/plugins-publish.yml
+    with:
+      sonatype-publish: ${{ inputs.sonatype-publish }}
+      java-version: ${{ inputs.java-version }}
+      kestra-version: ${{ inputs.kestra-version }}
+      skip-indexing: ${{ inputs.skip-indexing }}
+      maven-repositories: ${{ inputs.maven-repositories }}
+    secrets:
+      SONATYPE_USER: ${{ secrets.SONATYPE_USER }}
+      SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+      SONATYPE_GPG_KEYID: ${{ secrets.SONATYPE_GPG_KEYID }}
+      SONATYPE_GPG_PASSWORD: ${{ secrets.SONATYPE_GPG_PASSWORD }}
+      SONATYPE_GPG_FILE: ${{ secrets.SONATYPE_GPG_FILE }}
+      SLACK_RELEASES_WEBHOOK_URL: ${{ secrets.SLACK_RELEASES_WEBHOOK_URL }}
+      KESTRA_WEBHOOK_URL_PLUGIN_RELEASE_INDEX: ${{ secrets.KESTRA_WEBHOOK_URL_PLUGIN_RELEASE_INDEX }}
+
+  notify:
+    needs: [main, report, publish]
+    if: ${{ always() && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # Steps cannot test a secret in `if:`, and the webhook stays out of the job environment.
+      - name: Setup - Notification targets
+        id: notify
+        shell: bash
+        env:
+          SLACK_PLUGINS_WEBHOOK_URL: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
+        run: echo "slack=$([ -n "$SLACK_PLUGINS_WEBHOOK_URL" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Slack - Notify on failure
+        if: ${{ steps.notify.outputs.slack == 'true' }}
+        uses: kestra-io/actions/composite/slack-status@main
+        with:
+          webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
+          status: failure
+          suffix: ${{ inputs.kestra-version }}
+          # Ludovic Dehon: only he can ask Sonatype to raise the quota
+          extra-text: ${{ needs.publish.outputs.limit-reached == 'true' && '<@U01JA8ZTC07> Maven Central monthly release size limit reached, nothing was published. Needs a Sonatype quota increase, then re-run.' || '' }}
 
   otel-export-trace:
     if: always()
     name: OpenTelemetry Export Trace
     runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
-    needs: [main]
+    needs: [main, report, dependency-graph, publish, notify]
     steps:
       # Reconstruct and export the whole workflow -> job -> step trace. The live
       # Gradle/JUnit spans emitted during "main" nest under their step spans via
