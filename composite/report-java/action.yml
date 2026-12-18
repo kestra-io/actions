@@ -127,7 +127,10 @@ runs:
           cp -R "$dir"/. "$DEST"/
         done < <(find . .. -maxdepth 6 -type d -name allure-results -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null)
 
-        gcloud storage cp -r "$BUCKET_PATH/history" build/allure-results/
+        # A repository's first report has no history yet.
+        if gcloud storage ls "$BUCKET_PATH/history/" >/dev/null 2>&1; then
+          gcloud storage cp -r "$BUCKET_PATH/history" build/allure-results/
+        fi
         docker run --rm -v $PWD:/work tobix/allure-cli generate /work/build/allure-results/ -o /work/build/reports/allure --clean
 
         if [ -d build/reports/allure/ ]; then
