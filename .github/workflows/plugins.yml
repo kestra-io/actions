@@ -419,7 +419,7 @@ jobs:
 
       - name: Slack - Notify on failure
         if: ${{ steps.notify.outputs.slack == 'true' }}
-        uses: kestra-io/actions/composite/slack-status@ci/split-plugin-jobs
+        uses: kestra-io/actions/composite/slack-status@main
         with:
           webhook-url: ${{ secrets.SLACK_PLUGINS_WEBHOOK_URL }}
           status: failure

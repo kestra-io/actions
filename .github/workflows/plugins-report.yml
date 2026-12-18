@@ -36,14 +36,6 @@ jobs:
           fetch-tags: true
           persist-credentials: false
 
-      - name: Debug - OIDC claim (revert before merge)
-        shell: bash
-        run: |
-          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=debug" | jq -r .value)
-          payload=$(cut -d. -f2 <<< "$token" | tr '_-' '/+')
-          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="$payload="; done
-          base64 -d <<< "$payload" | jq -r '"job_workflow_ref=" + .job_workflow_ref + " workflow_ref=" + .workflow_ref'
-
       # The artifact comes from the job that ran the plugin's code, which can upload anything under that name. It is
       # unpacked outside the workspace, and only regular files under the report folders are copied in, so it cannot
       # replace what later steps read or run (node_modules, .npmrc, .git/config).
@@ -69,7 +61,7 @@ jobs:
           done
 
       - name: Report - Java
-        uses: kestra-io/actions/composite/report-java@ci/split-plugin-jobs
+        uses: kestra-io/actions/composite/report-java@main
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dependency-graph: 'false'
@@ -89,7 +81,7 @@ jobs:
             component=plugin
 
       - name: Publish - Jar artifacts for PR only
-        uses: kestra-io/actions/composite/jar-upload@ci/split-plugin-jobs
+        uses: kestra-io/actions/composite/jar-upload@main
         if: ${{ inputs.generate-shadowjar == true && github.event_name == 'pull_request' && startsWith(github.repository, 'kestra-io/') }}
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
