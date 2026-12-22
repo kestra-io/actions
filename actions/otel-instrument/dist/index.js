@@ -16,8 +16,8 @@ import require$$1$3 from 'tls';
 import * as events$2 from 'events';
 import events__default from 'events';
 import { ok } from 'assert';
-import * as require$$6$1 from 'util';
-import require$$6__default, { inspect } from 'util';
+import * as util$i from 'util';
+import util__default, { inspect } from 'util';
 import require$$0$3 from 'node:assert';
 import require$$0$5 from 'node:net';
 import require$$2$2 from 'node:http';
@@ -37,7 +37,7 @@ import require$$5$4 from 'node:async_hooks';
 import require$$1$7 from 'node:console';
 import require$$1$8 from 'node:dns';
 import require$$5$5 from 'string_decoder';
-import * as child from 'child_process';
+import * as child_process from 'child_process';
 import { spawn } from 'child_process';
 import { setTimeout as setTimeout$1 } from 'timers';
 import * as require$$1$2 from 'stream';
@@ -46,7 +46,7 @@ import process$1 from 'process';
 import * as require$$0$1 from 'zlib';
 import require$$0__default from 'zlib';
 import require$$0$9 from 'http2';
-import require$$6$2, { fileURLToPath } from 'url';
+import require$$6$1, { fileURLToPath } from 'url';
 import require$$1$9 from 'dns';
 import 'node:crypto';
 import 'node:fs';
@@ -335,7 +335,7 @@ function requireTunnel$3 () {
 	var http = http__default;
 	var https = https__default;
 	var events = events__default;
-	var util = require$$6__default;
+	var util = util__default;
 
 
 	tunnel$3.httpOverHttp = httpOverHttp;
@@ -2910,6 +2910,7 @@ function requireDispatcherBase$1 () {
 	if (hasRequiredDispatcherBase$1) return dispatcherBase$1;
 	hasRequiredDispatcherBase$1 = 1;
 
+	const buffer = require$$0$2;
 	const Dispatcher = requireDispatcher$1();
 	const {
 	  ClientDestroyedError,
@@ -2922,6 +2923,7 @@ function requireDispatcherBase$1 () {
 	const kOnClosed = Symbol('onClosed');
 	const kInterceptedDispatch = Symbol('Intercepted Dispatch');
 	const kWebSocketOptions = Symbol('webSocketOptions');
+	const kEventSourceOptions = Symbol('eventSourceOptions');
 
 	class DispatcherBase extends Dispatcher {
 	  constructor (opts) {
@@ -2932,12 +2934,19 @@ function requireDispatcherBase$1 () {
 	    this[kClosed] = false;
 	    this[kOnClosed] = [];
 	    this[kWebSocketOptions] = opts?.webSocket ?? {};
+	    this[kEventSourceOptions] = opts?.eventSource ?? {};
 	  }
 
 	  get webSocketOptions () {
 	    return {
 	      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
 	      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+	    }
+	  }
+
+	  get eventSourceOptions () {
+	    return {
+	      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
 	    }
 	  }
 
@@ -9134,9 +9143,31 @@ function requireClientH1$1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -9558,8 +9589,6 @@ function requireClientH1$1 () {
 	  socket[kParser] = new Parser(client, socket, llhttpInstance);
 
 	  addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    const parser = this[kParser];
 
 	    // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -10490,8 +10519,6 @@ function requireClientH2$1 () {
 	  socket[kHTTP2Session] = session;
 
 	  util.addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    this[kError] = err;
 
 	    this[kClient][kOnError](err);
@@ -10565,8 +10592,6 @@ function requireClientH2$1 () {
 	}
 
 	function onHttp2SessionError (err) {
-	  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	  this[kSocket][kError] = err;
 	  this[kClient][kOnError](err);
 	}
@@ -11274,8 +11299,17 @@ function requireRedirectHandler$1 () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -11514,9 +11548,10 @@ function requireClient$2 () {
 	    // h2
 	    maxConcurrentStreams,
 	    allowH2,
-	    webSocket
+	    webSocket,
+	    eventSource
 	  } = {}) {
-	    super({ webSocket });
+	    super({ webSocket, eventSource });
 
 	    if (keepAlive !== undefined) {
 	      throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -12761,7 +12796,7 @@ function requireAgent$1 () {
 	}
 
 	class Agent extends DispatcherBase {
-	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
 	    if (typeof factory !== 'function') {
 	      throw new InvalidArgumentError('factory must be a function.')
 	    }
@@ -12780,11 +12815,15 @@ function requireAgent$1 () {
 	      connect = { ...connect };
 	    }
 
+	    if (tls && typeof tls !== 'function') {
+	      tls = { ...tls };
+	    }
+
 	    this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
 	      ? options.interceptors.Agent
 	      : [createRedirectInterceptor({ maxRedirections })];
 
-	    this[kOptions] = { ...util.deepClone(options), connect };
+	    this[kOptions] = { ...util.deepClone(options), connect, tls };
 	    this[kOptions].interceptors = options.interceptors
 	      ? { ...options.interceptors }
 	      : undefined;
@@ -12989,7 +13028,10 @@ function requireProxyAgent$1 () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13187,18 +13229,36 @@ function requireEnvHttpProxyAgent$1 () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -14653,6 +14713,9 @@ function requireApiStream$1 () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14731,12 +14794,16 @@ function requireApiStream$1 () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14780,7 +14847,7 @@ function requireApiStream$1 () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16384,6 +16451,9 @@ function requireGlobal$2 () {
 	const { InvalidArgumentError } = requireErrors$1();
 	const Agent = requireAgent$1();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16392,16 +16462,27 @@ function requireGlobal$2 () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$3 = {
@@ -21327,8 +21408,10 @@ function requireFetch$2 () {
 	  // 19. Run these steps in parallel:
 
 	  //    1. Run these steps, but abort when fetchParams is canceled:
-	  fetchParams.controller.onAborted = onAborted;
-	  fetchParams.controller.on('terminated', onAborted);
+	  if (!fetchParams.controller.resume) {
+	    fetchParams.controller.on('terminated', onAborted);
+	  }
+
 	  fetchParams.controller.resume = async () => {
 	    // 1. While true
 	    while (true) {
@@ -21497,8 +21580,6 @@ function requireFetch$2 () {
 	          }
 	          location = headersList.get('location', true);
 
-	          this.body = new Readable({ read: resume });
-
 	          const decoders = [];
 
 	          const willFollow = location && request.redirect === 'follow' &&
@@ -21516,7 +21597,7 @@ function requireFetch$2 () {
 	            // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
 	            const maxContentEncodings = 5;
 	            if (codings.length > maxContentEncodings) {
-	              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
+	              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
 	              return true
 	            }
 
@@ -21548,6 +21629,8 @@ function requireFetch$2 () {
 	              }
 	            }
 	          }
+
+	          this.body = new Readable({ read: resume });
 
 	          const onError = this.onError.bind(this);
 
@@ -21593,10 +21676,6 @@ function requireFetch$2 () {
 	        onComplete () {
 	          if (this.abort) {
 	            fetchParams.controller.off('terminated', this.abort);
-	          }
-
-	          if (fetchParams.controller.onAborted) {
-	            fetchParams.controller.off('terminated', fetchParams.controller.onAborted);
 	          }
 
 	          fetchParams.controller.ended = true;
@@ -25226,7 +25305,7 @@ function requireUtil$b () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols$5();
 	const { states, opcodes } = requireConstants$7();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents$1();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents$1();
 	const { isUtf8 } = require$$0$2;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl$1();
 
@@ -25426,11 +25505,26 @@ function requireUtil$b () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25666,7 +25760,7 @@ function requireConnection$1 () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols$5();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$b();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$b();
 	const { channels } = requireDiagnostics$1();
 	const { CloseEvent } = requireEvents$1();
 	const { makeRequest } = requireRequest$2();
@@ -25765,7 +25859,10 @@ function requireConnection$1 () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -26396,6 +26493,20 @@ function requireReceiver$1 () {
 	        if (isControlFrame(this.#info.opcode)) {
 	          this.#loop = this.parseControlFrame(body);
 	          this.#state = parserStates.INFO;
+
+	          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+	          // stop parsing and resume on drain so a PING flood cannot grow the
+	          // outbound queue without bound.
+	          const socket = this.ws[kResponse].socket;
+	          if (this.#loop && socket.writableNeedDrain) {
+	            this.#loop = false;
+	            socket.once('drain', () => {
+	              if (this.destroyed) return
+	              this.#loop = true;
+	              this.run(callback);
+	            });
+	            return
+	          }
 	        } else {
 	          if (!this.#info.compressed) {
 	            if (!this.writeFragments(body)) {
@@ -27427,6 +27538,7 @@ var hasRequiredEventsourceStream$1;
 function requireEventsourceStream$1 () {
 	if (hasRequiredEventsourceStream$1) return eventsourceStream$1;
 	hasRequiredEventsourceStream$1 = 1;
+	const buffer = require$$0$2;
 	const { Transform } = require$$0$4;
 	const { isASCIINumber, isValidLastEventId } = requireUtil$a();
 
@@ -27451,10 +27563,18 @@ function requireEventsourceStream$1 () {
 	 */
 	const SPACE = 0x20;
 
+	const defaultMaxEventSize = buffer.kStringMaxLength;
+
 	const DATA = Buffer.from('data');
 	const EVENT = Buffer.from('event');
 	const ID = Buffer.from('id');
 	const RETRY = Buffer.from('retry');
+
+	// Each data field creates a string node, and each unconsumed input chunk keeps
+	// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+	const minParserItems = 1024;
+	const maxParserItems = 131072;
+	const bytesPerParserItem = 128;
 
 	function isASCIINumberBytes (buffer, start) {
 	  if (start >= buffer.length) {
@@ -27492,6 +27612,12 @@ function requireEventsourceStream$1 () {
 	  }
 
 	  return true
+	}
+
+	function createMaxEventSizeExceededError () {
+	  const error = new Error('EventSource message size exceeded');
+	  error.aborted = false;
+	  return error
 	}
 
 	/**
@@ -27542,6 +27668,13 @@ function requireEventsourceStream$1 () {
 	  pos = 0
 	  lineChunkIndex = 0
 	  linePos = 0
+	  lineLength = 0
+	  eventSize = 0
+	  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+	  dataLineCount = 0
+	  maxEventSize
+	  maxDataLines
+	  maxBufferedChunks
 
 	  event = {
 	    data: undefined,
@@ -27552,6 +27685,7 @@ function requireEventsourceStream$1 () {
 
 	  /**
 	   * @param {object} options
+	   * @param {number} [options.maxEventSize]
 	   * @param {eventSourceSettings} options.eventSourceSettings
 	   * @param {Function} [options.push]
 	   */
@@ -27563,6 +27697,12 @@ function requireEventsourceStream$1 () {
 	    super(options);
 
 	    this.state = options.eventSourceSettings || {};
+	    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize;
+	    const parserItemLimit = this.maxEventSize > 0
+	      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+	      : 0;
+	    this.maxDataLines = parserItemLimit;
+	    this.maxBufferedChunks = parserItemLimit;
 	    if (options.push) {
 	      this.push = options.push;
 	    }
@@ -27580,6 +27720,14 @@ function requireEventsourceStream$1 () {
 	      return
 	    }
 
+	    // A leading line ending can immediately release the currently buffered
+	    // line, even when it uses the final allowed chunk slot.
+	    if (this.maxEventSize > 0 &&
+	        this.chunks.length >= this.maxBufferedChunks &&
+	        chunk[0] !== LF && chunk[0] !== CR) {
+	      callback(createMaxEventSizeExceededError());
+	      return
+	    }
 	    this.chunks.push(chunk);
 
 	    // Strip leading byte-order-mark if we opened the stream and started
@@ -27658,7 +27806,12 @@ function requireEventsourceStream$1 () {
 
 	        // In any case, we can process the line as we reached an
 	        // end-of-line character
-	        this.parseLine(this.readLine(), this.event);
+	        try {
+	          this.parseLine(this.readLine(), this.event);
+	        } catch (error) {
+	          callback(error);
+	          return
+	        }
 	        this.consumeCurrentByte();
 	        // A line was processed and this could be the end of the event. We need
 	        // to check if the next line is empty to determine if the event is
@@ -27667,15 +27820,28 @@ function requireEventsourceStream$1 () {
 	        continue
 	      }
 
+	      // readLine() is only called after CR or LF. Reject an unfinished line
+	      // before it can retain an unbounded number of decoded chunks. The seven
+	      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+	      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+	        callback(createMaxEventSizeExceededError());
+	        return
+	      }
 	      this.advanceCursor();
 	    }
 
 	    callback();
 	  }
 
+	  _destroy (error, callback) {
+	    this.chunks.length = 0;
+	    this.clearEvent();
+	    super._destroy(error, callback);
+	  }
+
 	  /**
 	   * @param {Buffer} line
-	   * @param {EventStreamEvent} event
+	   * @param {EventSourceStreamEvent} event
 	   */
 	  parseLine (line, event) {
 	    // If the line is empty (a blank line)
@@ -27709,6 +27875,13 @@ function requireEventsourceStream$1 () {
 	    }
 
 	    if (isFieldName(line, fieldLength, DATA)) {
+	      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+	        throw createMaxEventSizeExceededError()
+	      }
+	      const valueBytes = line.length - valueStart;
+	      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes;
+	      this.setEventFieldSize('data', dataSize);
+
 	      const value = line.toString('utf8', valueStart);
 
 	      if (event.data === undefined) {
@@ -27716,11 +27889,13 @@ function requireEventsourceStream$1 () {
 	      } else {
 	        event.data += `\n${value}`;
 	      }
+	      this.dataLineCount++;
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, RETRY)) {
 	      if (isASCIINumberBytes(line, valueStart)) {
+	        this.setEventFieldSize('retry', line.length - valueStart);
 	        event.retry = line.toString('utf8', valueStart);
 	      }
 	      return
@@ -27728,18 +27903,27 @@ function requireEventsourceStream$1 () {
 
 	    if (isFieldName(line, fieldLength, ID)) {
 	      if (isValidLastEventIdBytes(line, valueStart)) {
+	        this.setEventFieldSize('id', line.length - valueStart);
 	        event.id = line.toString('utf8', valueStart);
 	      }
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, EVENT)) {
-	      const value = line.toString('utf8', valueStart);
-
-	      if (value.length > 0) {
-	        event.event = value;
+	      if (valueStart < line.length) {
+	        this.setEventFieldSize('event', line.length - valueStart);
+	        event.event = line.toString('utf8', valueStart);
 	      }
 	    }
+	  }
+
+	  setEventFieldSize (field, size) {
+	    const eventSize = this.eventSize - this.eventFieldSizes[field] + size;
+	    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+	      throw createMaxEventSizeExceededError()
+	    }
+	    this.eventSize = eventSize;
+	    this.eventFieldSizes[field] = size;
 	  }
 
 	  /**
@@ -27772,6 +27956,12 @@ function requireEventsourceStream$1 () {
 	    this.event.event = undefined;
 	    this.event.id = undefined;
 	    this.event.retry = undefined;
+	    this.eventSize = 0;
+	    this.dataLineCount = 0;
+	    this.eventFieldSizes.data = 0;
+	    this.eventFieldSizes.event = 0;
+	    this.eventFieldSizes.id = 0;
+	    this.eventFieldSizes.retry = 0;
 	  }
 
 	  hasPendingEvent () {
@@ -27807,14 +27997,16 @@ function requireEventsourceStream$1 () {
 	  syncLineStartToCursor () {
 	    this.lineChunkIndex = this.chunkIndex;
 	    this.linePos = this.pos;
+	    this.lineLength = 0;
 	    this.dropConsumedChunks();
 	  }
 
 	  dropConsumedChunks () {
-	    while (this.lineChunkIndex > 0) {
-	      this.chunks.shift();
-	      this.lineChunkIndex--;
-	      this.chunkIndex--;
+	    if (this.lineChunkIndex > 0) {
+	      const consumed = this.lineChunkIndex;
+	      this.chunks.splice(0, consumed);
+	      this.lineChunkIndex = 0;
+	      this.chunkIndex -= consumed;
 	    }
 
 	    if (this.chunkIndex === this.chunks.length) {
@@ -27940,6 +28132,7 @@ function requireEventsource$1 () {
 	const { delay } = requireUtil$a();
 	const { kEnumerableProperty } = requireUtil$h();
 	const { environmentSettingsObject } = requireUtil$g();
+	const { getGlobalDispatcher } = requireGlobal$2();
 
 	let experimentalWarned = false;
 
@@ -28221,6 +28414,7 @@ function requireEventsource$1 () {
 
 	      const eventSourceStream = new EventSourceStream({
 	        eventSourceSettings: this.#state,
+	        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
 	        push: (event) => {
 	          this.dispatchEvent(createFastMessageEvent(
 	            event.type,
@@ -28399,7 +28593,8 @@ function requireEventsource$1 () {
 	  },
 	  {
 	    key: 'dispatcher', // undici only
-	    converter: webidl.converters.any
+	    converter: webidl.converters.any,
+	    defaultValue: () => getGlobalDispatcher()
 	  }
 	]);
 
@@ -30078,7 +30273,7 @@ class ToolRunner extends events$2.EventEmitter {
                     return reject(new Error(`The cwd: ${this.options.cwd} does not exist!`));
                 }
                 const fileName = this._getSpawnFileName();
-                const cp = child.spawn(fileName, this._getSpawnArgs(optionsNonNull), this._getSpawnOptions(this.options, fileName));
+                const cp = child_process.spawn(fileName, this._getSpawnArgs(optionsNonNull), this._getSpawnOptions(this.options, fileName));
                 let stdbuffer = '';
                 if (cp.stdout) {
                     cp.stdout.on('data', (data) => {
@@ -31838,7 +32033,9 @@ function expand(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -31953,6 +32150,44 @@ var endpoint = withDefaults$2(null, DEFAULTS);
  * Copyright(c) 2015 Douglas Christopher Wilson
  * MIT Licensed
  */
+const SP = 32; // " "
+const HTAB = 9; // "\t"
+const SEMI = 59; // ";"
+const EQ = 61; // "="
+const DQUOTE = 34; // '"'
+const BSLASH = 92; // "\\"
+const COMMA = 44; // ","
+const LOWER_CASE = 1;
+const OWS = 2;
+const SEMI_FLAG = 4;
+const COMMA_FLAG = 8;
+const TOKEN_FLAG = 16;
+const NON_ASCII = 0xff00;
+const CASE_FLAGS = LOWER_CASE | NON_ASCII;
+/**
+ * Character flags used to normalize HTTP field values while scanning.
+ * Out-of-range reads intentionally coerce to zero in bitwise expressions.
+ */
+const CHAR_MAP = new Uint8Array(0x100);
+CHAR_MAP[HTAB] |= OWS;
+CHAR_MAP[SP] |= OWS;
+CHAR_MAP[SEMI] |= SEMI_FLAG;
+CHAR_MAP[COMMA] |= COMMA_FLAG;
+for (let code = 0x80 /* non-ASCII */; code <= 0xff; code++) {
+    CHAR_MAP[code] |= LOWER_CASE;
+}
+for (const char of "!#$%&'*+-.^_`|~") {
+    CHAR_MAP[char.charCodeAt(0)] |= TOKEN_FLAG;
+}
+for (let code = 0x30 /* 0 */; code <= 0x39 /* 9 */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+for (let code = 0x41 /* A */; code <= 0x5a /* Z */; code++) {
+    CHAR_MAP[code] |= LOWER_CASE | TOKEN_FLAG;
+}
+for (let code = 0x61 /* a */; code <= 0x7a /* z */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
 /**
  * Null object perf optimization. Faster than `Object.create(null)` and `{ __proto__: null }`.
  */
@@ -31965,112 +32200,158 @@ const NullObject = /* @__PURE__ */ (() => {
  * Parse a `Content-Type` header.
  */
 function parse$1(header, options) {
-    const stopChar = 65_536; // Sentinel for "no stop char".
+    const stopFlags = SEMI_FLAG | (0);
     const len = header.length;
-    let index = skipOWS(header, 0, len);
-    const valueStart = index;
-    index = skipValue(header, index, len, stopChar);
-    const valueEnd = trailingOWS(header, valueStart, index);
-    const type = header.slice(valueStart, valueEnd).toLowerCase();
-    return parseParameters(header, type, index, len, stopChar);
+    let valueStart = 0;
+    while ((CHAR_MAP[header.charCodeAt(valueStart)] & OWS) !== 0) {
+        valueStart++;
+    }
+    let index = valueStart;
+    let typeFlags = 0;
+    let whitespace = -1;
+    let stop = 0;
+    while (index < len) {
+        const code = header.charCodeAt(index);
+        const flags = CHAR_MAP[code];
+        if ((flags & stopFlags) !== 0) {
+            stop |= flags & COMMA_FLAG;
+            break;
+        }
+        if ((flags & OWS) !== 0) {
+            if (whitespace === -1)
+                whitespace = index;
+        }
+        else {
+            whitespace = -1;
+        }
+        typeFlags |= (code & NON_ASCII) | flags;
+        index++;
+    }
+    const valueEnd = whitespace === -1 ? index : whitespace;
+    const value = header.slice(valueStart, valueEnd);
+    const type = (typeFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+    if (index === len || stop !== 0) {
+        return { type, index, parameters: new NullObject() };
+    }
+    return parseParameters(header, type, index, len, stopFlags);
 }
-const SP = 32; // " "
-const HTAB = 9; // "\t"
-const SEMI = 59; // ";"
-const EQ = 61; // "="
-const DQUOTE = 34; // '"'
-const BSLASH = 92; // "\\"
 /**
  * Parses the parameters of a `Content-Type` header starting at the given index.
  */
-function parseParameters(header, type, index, len, stopChar) {
+function parseParameters(header, type, index, len, stopFlags) {
     const parameters = new NullObject();
     parameter: while (index < len) {
-        if (header.charCodeAt(index) === stopChar)
-            break;
-        index = skipOWS(header, index + 1 /* Skip over ; */, len);
+        index++; // Skip over ;
+        while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+            index++;
+        }
         const keyStart = index;
+        let keyFlags = 0;
+        let keyWhitespace = -1;
         while (index < len) {
             const code = header.charCodeAt(index);
-            if (code === stopChar)
-                break parameter;
-            if (code === SEMI)
+            const flags = CHAR_MAP[code];
+            if ((flags & stopFlags) !== 0) {
+                if ((flags & COMMA_FLAG) !== 0)
+                    break parameter;
                 continue parameter;
+            }
             if (code === EQ) {
-                const keyEnd = trailingOWS(header, keyStart, index);
-                const key = header.slice(keyStart, keyEnd).toLowerCase();
-                index = skipOWS(header, index + 1, len);
-                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                const keyEnd = keyWhitespace === -1 ? index : keyWhitespace;
+                const value = header.slice(keyStart, keyEnd);
+                const key = (keyFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+                index++;
+                while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
                     index++;
-                    let value = "";
+                }
+                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                    const quotedStart = ++index;
+                    let escaped = false;
                     while (index < len) {
-                        const code = header.charCodeAt(index++);
+                        const code = header.charCodeAt(index);
                         if (code === DQUOTE) {
-                            index = skipValue(header, index, len, stopChar);
-                            if (parameters[key] === undefined)
-                                parameters[key] = value;
-                            break;
+                            if (parameters[key] === undefined) {
+                                parameters[key] = escaped
+                                    ? unescapeQuotedPairs(header, quotedStart, index)
+                                    : header.slice(quotedStart, index);
+                            }
+                            index++;
+                            let stop = 0;
+                            // Discard characters between quote and delimiter.
+                            while (index < len) {
+                                const code = header.charCodeAt(index);
+                                const flags = CHAR_MAP[code];
+                                if ((flags & stopFlags) !== 0) {
+                                    stop = flags & COMMA_FLAG;
+                                    break;
+                                }
+                                index++;
+                            }
+                            if (stop !== 0)
+                                break parameter;
+                            continue parameter;
                         }
-                        if (code === BSLASH && index < len) {
-                            value += header[index++];
+                        if (code === BSLASH && index + 1 < len) {
+                            escaped = true;
+                            index += 2;
                             continue;
                         }
-                        value += String.fromCharCode(code);
+                        index++;
                     }
                     continue parameter;
                 }
                 const valueStart = index;
-                index = skipValue(header, index, len, stopChar);
+                let stop = 0;
+                let valueWhitespace = -1;
+                while (index < len) {
+                    const code = header.charCodeAt(index);
+                    const flags = CHAR_MAP[code];
+                    if ((flags & stopFlags) !== 0) {
+                        stop = flags & COMMA_FLAG;
+                        break;
+                    }
+                    if ((flags & OWS) !== 0) {
+                        if (valueWhitespace === -1)
+                            valueWhitespace = index;
+                    }
+                    else {
+                        valueWhitespace = -1;
+                    }
+                    index++;
+                }
                 if (parameters[key] === undefined) {
-                    const valueEnd = trailingOWS(header, valueStart, index);
+                    const valueEnd = valueWhitespace === -1 ? index : valueWhitespace;
                     parameters[key] = header.slice(valueStart, valueEnd);
                 }
+                if (stop !== 0)
+                    break parameter;
                 continue parameter;
             }
+            if ((flags & OWS) !== 0) {
+                if (keyWhitespace === -1)
+                    keyWhitespace = index;
+            }
+            else {
+                keyWhitespace = -1;
+            }
+            keyFlags |= (code & NON_ASCII) | flags;
             index++;
         }
     }
     return { type, index, parameters };
 }
 /**
- * Skip over characters until a semicolon or other exit character.
+ * Remove backslashes from quoted pairs in a known-terminated quoted string body.
  */
-function skipValue(str, index, len, stopChar) {
-    while (index < len) {
-        const code = str.charCodeAt(index);
-        if (code === SEMI || code === stopChar)
-            break;
-        index++;
+function unescapeQuotedPairs(str, start, end) {
+    let result = "";
+    for (let index = start; index < end; index++) {
+        if (str.charCodeAt(index) === BSLASH) {
+            result += str.slice(start, index);
+            start = ++index;
+        }
     }
-    return index;
-}
-/**
- * Skip optional whitespace (OWS) in an HTTP header value.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function skipOWS(header, index, len) {
-    while (index < len) {
-        const char = header.charCodeAt(index);
-        if (char !== SP && char !== HTAB)
-            break;
-        index++;
-    }
-    return index;
-}
-/**
- * Trim optional whitespace (OWS) from the end of a substring.
- *
- * OWS is defined in RFC 9110 sec 5.6.3 as SP (" ") or HTAB ("\t").
- */
-function trailingOWS(header, start, end) {
-    while (end > start) {
-        const char = header.charCodeAt(end - 1);
-        if (char !== SP && char !== HTAB)
-            break;
-        end--;
-    }
-    return end;
+    return result + str.slice(start, end);
 }
 
 const intRegex = /^-?\d+$/;
@@ -32103,10 +32384,39 @@ const isUnstringifiable = (val) =>
  * @returns {boolean} True if the value is a RawJSON instance.
  */
 const isRawJSON = (val) =>
-  val !== null &&
-  typeof val === "object" &&
-  val.constructor &&
-  val.constructor.name === "RawJSON";
+  typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+
+/**
+ * Decodes custom-format BigInt strings and unescapes noise strings.
+ *
+ * @param {any} value Candidate value to decode.
+ * @returns {any} Converted BigInt, unescaped noise string, or original value.
+ */
+const decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+
+  if (noiseValue.test(value)) return value.slice(0, -1);
+
+  return value;
+};
+
+/**
+ * Invokes a user reviver function if provided, preserving receiver and arguments.
+ *
+ * @param {Reviver | undefined} reviver Custom reviver callback.
+ * @param {any} thisArg Receiver value (`this`) for the callback.
+ * @param {string | number | undefined} key Current property key or array index.
+ * @param {any} value Current value.
+ * @param {{ source: string }} [context] Native JSON.parse reviver context when available.
+ * @returns {any} Transformed value or original value when reviver is absent.
+ */
+const applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+
+  return reviver.call(thisArg, key, value, context);
+};
 
 /**
  * Iteratively converts a JS value to a JSON string.
@@ -32123,10 +32433,11 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
   const propertyList = Array.isArray(replacer)
     ? new Set(replacer.map(String))
     : null;
+  const supportsRawJSON = "rawJSON" in JSON;
 
   /**
-   * Prepares a value for stringification by resolving toJSON, handling BigInts,
-   * applying custom replacers, and unwrapping primitive objects.
+   * Prepares a value for stringification by resolving toJSON, applying custom replacers,
+   * handling BigInts/noise strings, and unwrapping primitive objects.
    *
    * @param {object|Array} parent The parent object or array holding the value.
    * @param {string} key The key associated with the value.
@@ -32141,20 +32452,6 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       val = val.toJSON(key);
     }
 
-    const isNoise = typeof val === "string" && noiseValue.test(val);
-
-    if (isNoise) return val + "n";
-
-    const isBigInt = typeof val === "bigint";
-
-    if (isBigInt) {
-      const supportsRawJSON = "rawJSON" in JSON;
-
-      if (supportsRawJSON) return JSON.rawJSON(val.toString());
-
-      return val.toString() + "n";
-    }
-
     const isPostReplacerObject = val !== null && typeof val === "object";
 
     if (isPostReplacerObject) {
@@ -32166,6 +32463,16 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       if (isPrimitiveWrapper) {
         val = val.valueOf();
       }
+    }
+
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+
+      return val.toString() + "n";
     }
 
     return val;
@@ -32185,19 +32492,32 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
     return originalStringify(rootProcessed);
   }
 
-  const chunks = [];
+  /**
+   * Creates an iterative traversal stack frame for an object or array.
+   *
+   * @param {object|Array} parent Parent container.
+   * @param {string} key Property key or array index in parent.
+   * @param {object|Array} val Current container value.
+   * @returns {object} Stack frame descriptor.
+   */
+  const createStackNode = (parent, key, val) => {
+    const isArray = Array.isArray(val);
 
-  const stack = [
-    {
-      parent: { "": rootProcessed },
-      key: "",
-      val: rootProcessed,
-      isArray: Array.isArray(rootProcessed),
-      keys: Array.isArray(rootProcessed) ? null : Object.keys(rootProcessed),
+    return {
+      parent,
+      key,
+      val,
+      isArray,
+      length: isArray ? val.length : 0,
+      keys: isArray ? null : Object.keys(val),
       index: 0,
       first: true,
-    },
-  ];
+    };
+  };
+
+  const chunks = [];
+
+  const stack = [createStackNode({ "": rootProcessed }, "", rootProcessed)];
 
   const visited = new WeakSet([rootProcessed]);
 
@@ -32211,7 +32531,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
     let isDone = false;
 
     if (node.isArray) {
-      if (node.index < node.val.length) {
+      if (node.index < node.length) {
         if (!node.first) chunks.push(",");
 
         const childRaw = node.val[node.index];
@@ -32233,15 +32553,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 
             visited.add(childVal);
 
-            stack.push({
-              parent: node.val,
-              key: String(node.index),
-              val: childVal,
-              isArray: Array.isArray(childVal),
-              keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-              index: 0,
-              first: true,
-            });
+            stack.push(createStackNode(node.val, String(node.index), childVal));
 
             node.first = false;
             node.index++;
@@ -32284,15 +32596,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 
           visited.add(childVal);
 
-          stack.push({
-            parent: node.val,
-            key: k,
-            val: childVal,
-            isArray: Array.isArray(childVal),
-            keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-            index: 0,
-            first: true,
-          });
+          stack.push(createStackNode(node.val, k, childVal));
 
           node.first = false;
 
@@ -32325,6 +32629,45 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 };
 
 /**
+ * Builds a native JSON.stringify replacer callback that filters object keys by allowlist,
+ * invokes custom replacers on original values, marks noise strings, and maps BigInts.
+ *
+ * @param {Replacer | Array<string | number> | null | undefined} replacer User replacer function or property allowlist.
+ * @param {(val: bigint) => any} mapBigInt Mapper converting BigInt values to JSON.rawJSON or suffixed strings.
+ * @param {boolean} markNoise Whether to append an extra `"n"` to noise strings for fallback unescaping.
+ * @returns {(this: any, key: string, val: any) => any} Replacer callback for native JSON.stringify.
+ */
+const createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+  let isTopLevel = true;
+
+  return function (key, val) {
+    const isPlainHolderObject =
+      typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey =
+      !isTopLevel &&
+      propertyList !== null &&
+      isPlainHolderObject &&
+      !propertyList.has(String(key));
+
+    isTopLevel = false;
+    if (isFilteredKey) return undefined;
+
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+
+    return val;
+  };
+};
+
+/**
  * Converts a JavaScript value to a JSON string.
  *
  * Supports serialization of BigInt values using two strategies:
@@ -32348,57 +32691,34 @@ const JSONStringify = (value, replacer, space) => {
     if (supportsRawJSON) {
       return originalStringify(
         value,
-        (key, val) => {
-          if (typeof val === "bigint") return JSON.rawJSON(val.toString());
-
-          const hasFunctionReplacer = typeof replacer === "function";
-
-          if (hasFunctionReplacer) ;
-
-          const isKeyInArrayReplacer =
-            Array.isArray(replacer) && replacer.includes(key);
-
-          if (isKeyInArrayReplacer) return val;
-
-          return val;
-        },
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false,
+        ),
         space,
       );
     }
 
-    if (!value) return originalStringify(value, replacer, space);
+    // `0n` is falsy but must go through the BigInt path
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
 
     const convertedToCustomJSON = originalStringify(
       value,
-      (key, val) => {
-        const isNoise = typeof val === "string" && noiseValue.test(val);
-
-        if (isNoise) return val.toString() + "n"; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
-
-        if (typeof val === "bigint") return val.toString() + "n";
-
-        const hasFunctionReplacer = typeof replacer === "function";
-
-        if (hasFunctionReplacer) ;
-
-        const isKeyInArrayReplacer =
-          Array.isArray(replacer) && replacer.includes(key);
-
-        if (isKeyInArrayReplacer) return val;
-
-        return val;
-      },
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
       space,
     );
+
+    if (convertedToCustomJSON === undefined) return undefined;
 
     const processedJSON = convertedToCustomJSON.replace(
       bigIntsStringify,
       "$1$2$3",
     ); // Delete one "n" off the end of every BigInt value
 
-    const denoisedJSON = processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
-
-    return denoisedJSON;
+    return processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
   } catch (error) {
     if (error instanceof RangeError) {
       const convertedJSON = stringifyIteratively(value, replacer);
@@ -32460,16 +32780,15 @@ const isContextSourceSupported = () => {
  * @param {Reviver} [userReviver] User's custom reviver function.
  * @returns {any} The transformed value.
  */
-const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
-  const isCustomFormatBigInt =
-    typeof value === "string" && customFormat.test(value);
+const convertMarkedBigIntsReviver = function (
+  key,
+  value,
+  context,
+  userReviver,
+) {
+  value = decodeMarkedString(value);
 
-  if (isCustomFormatBigInt) return BigInt(value.slice(0, -1));
-
-  const isNoiseValue = typeof value === "string" && noiseValue.test(value);
-  if (isNoiseValue) return value.slice(0, -1);
-
-  return value;
+  return applyUserReviver(userReviver, this, key, value, context);
 };
 
 /**
@@ -32484,17 +32803,19 @@ const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
  * @returns {any} Parsed JavaScript value.
  */
 const JSONParseV2 = (text, reviver) => {
-  return JSON.parse(text, (key, value, context) => {
+  return JSON.parse(text, function (key, value, context) {
     const isNumber = typeof value === "number";
-    const isOutOfBounds =
-      value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER;
-    const isBigNumber = isNumber && isOutOfBounds;
-    const isInt = context && intRegex.test(context.source);
-    const isBigInt = isBigNumber && isInt;
+    const isBigNumber =
+      isNumber &&
+      (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
+    const hasSource =
+      context !== undefined && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
 
-    if (isBigInt) return BigInt(context.source);
+    if (isBigInt) value = BigInt(context.source);
 
-    return value;
+    return applyUserReviver(reviver, this, key, value, context);
   });
 };
 
@@ -32503,6 +32824,24 @@ const MAX_DIGITS = MAX_INT.length;
 const stringsOrLargeNumbers =
   /"(?:[^"\\]|\\.)*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
 const noiseValueWithQuotes = /^"-?\d+n+"$/; // Noise - strings that match the custom format before being converted to it
+const jsonWhitespace = new Set([" ", "\t", "\r", "\n"]);
+
+/**
+ * Checks whether the next non-whitespace character starting at `startIndex` is `:`.
+ *
+ * @param {string} text Full JSON string.
+ * @param {number} startIndex Offset immediately after the matched string token.
+ * @returns {boolean} True if `:` follows optional JSON whitespace.
+ */
+const isFollowedByColon = (text, startIndex) => {
+  let index = startIndex;
+
+  while (jsonWhitespace.has(text[index])) {
+    index++;
+  }
+
+  return text[index] === ":";
+};
 
 /**
  * Iteratively traverses the parsed object bottom-up (post-order),
@@ -32535,26 +32874,21 @@ const applyReviverIteratively = (parsed, userReviver) => {
       }
     } else {
       const { parent, key } = node;
-      let value = parent[key];
+      let value = decodeMarkedString(parent[key]);
 
-      if (typeof value === "string") {
-        const isCustomFormatBigInt = customFormat.test(value);
-
-        if (isCustomFormatBigInt) {
-          value = BigInt(value.slice(0, -1));
-        } else {
-          const isNoise = noiseValue.test(value);
-
-          if (isNoise) value = value.slice(0, -1);
-        }
-      }
+      value = applyUserReviver(userReviver, parent, key, value);
 
       const isDeleted = value === undefined;
 
       if (isDeleted) {
-        delete parent[key];
+        Reflect.deleteProperty(parent, key);
       } else {
-        parent[key] = value;
+        Reflect.defineProperty(parent, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
 
       stack.pop();
@@ -32573,11 +32907,18 @@ const applyReviverIteratively = (parsed, userReviver) => {
 const serializeBigInts = (text) => {
   return text.replace(
     stringsOrLargeNumbers,
-    (match, digits, fractional, exponential) => {
+    (match, digits, fractional, exponential, offset) => {
       const isString = match[0] === '"';
       const isNoise = isString && noiseValueWithQuotes.test(match);
 
-      if (isNoise) return match.substring(0, match.length - 1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+      if (isNoise) {
+        const afterMatch = offset + match.length;
+        const isPropertyName = isFollowedByColon(text, afterMatch);
+
+        if (isPropertyName) return match;
+
+        return match.slice(0, -1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+      }
 
       const hasFractionalOrExponential = fractional || exponential;
 
@@ -32598,6 +32939,17 @@ const serializeBigInts = (text) => {
 };
 
 /**
+ * Wraps a reviver callback to record whether an exception originated inside user code.
+ *
+ * @param {Reviver | undefined} reviver User reviver callback.
+ * @param {() => void} onError Callback invoked if `reviver` throws.
+ * @returns {Reviver | undefined} Guarded reviver function or original non-function value.
+ */
+const createGuardedReviver = (reviver, onError) => {
+  return reviver;
+};
+
+/**
  * Converts a JSON string into a JavaScript value.
  *
  * Supports parsing of large integers using two strategies:
@@ -32615,23 +32967,31 @@ const serializeBigInts = (text) => {
  * @throws {SyntaxError} If text is not valid JSON.
  */
 const JSONParse = (text, reviver) => {
-  if (!text) return originalParse(text, reviver);
+  // Native JSON.parse coerces non-string input via toString, so delegate to it
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
+  const guardedReviver = createGuardedReviver(reviver);
 
   try {
-    if (isContextSourceSupported()) return JSONParseV2(text, reviver); // Shortcut to a faster (2x) and simpler version
+    if (isContextSourceSupported()) return JSONParseV2(text, guardedReviver); // Shortcut to a faster (2x) and simpler version
 
     // Find and mark big numbers with "n"
     const serializedData = serializeBigInts(text);
 
-    return originalParse(serializedData, (key, value, context) =>
-      convertMarkedBigIntsReviver(key, value, context, reviver),
-    );
+    return originalParse(serializedData, function (key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        guardedReviver,
+      );
+    });
   } catch (error) {
-    if (error instanceof RangeError) {
+    if (error instanceof RangeError && true) {
       const serializedData = serializeBigInts(text);
       const parsed = originalParse(serializedData);
 
-      return applyReviverIteratively(parsed);
+      return applyReviverIteratively(parsed, reviver);
     }
 
     throw error;
@@ -32680,7 +33040,7 @@ class RequestError extends Error {
 // pkg/dist-src/index.js
 
 // pkg/dist-src/version.js
-var VERSION$8 = "10.0.16";
+var VERSION$8 = "10.0.19";
 
 // pkg/dist-src/defaults.js
 var defaults_default = {
@@ -32751,10 +33111,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url,
     status,
@@ -32824,7 +33181,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -32836,9 +33193,9 @@ function toErrorMessage(data) {
   if (typeof data === "object" && data !== null && "message" in data) {
     const objectData = data;
     const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
-    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 
 // pkg/dist-src/with-defaults.js
@@ -35796,6 +36153,35 @@ function requireConstants$6 () {
 	// the shortest version with a build 0.0.0+BUILD.
 	const MAX_SAFE_BUILD_LENGTH = MAX_LENGTH - 6;
 
+	// ECMAScript whitespace and line terminators matched by \s.
+	const WHITESPACE_CHARACTERS = [
+	  '\t',
+	  '\n',
+	  '\v',
+	  '\f',
+	  '\r',
+	  ' ',
+	  '\u00a0',
+	  '\u1680',
+	  '\u2000',
+	  '\u2001',
+	  '\u2002',
+	  '\u2003',
+	  '\u2004',
+	  '\u2005',
+	  '\u2006',
+	  '\u2007',
+	  '\u2008',
+	  '\u2009',
+	  '\u200a',
+	  '\u2028',
+	  '\u2029',
+	  '\u202f',
+	  '\u205f',
+	  '\u3000',
+	  '\ufeff',
+	];
+
 	const RELEASE_TYPES = [
 	  'major',
 	  'premajor',
@@ -35811,6 +36197,7 @@ function requireConstants$6 () {
 	  MAX_SAFE_COMPONENT_LENGTH,
 	  MAX_SAFE_BUILD_LENGTH,
 	  MAX_SAFE_INTEGER,
+	  WHITESPACE_CHARACTERS,
 	  RELEASE_TYPES,
 	  SEMVER_SPEC_VERSION,
 	  FLAG_INCLUDE_PRERELEASE: 0b001,
@@ -37100,6 +37487,451 @@ function requireLrucache () {
 	return lrucache;
 }
 
+var trimComparatorWhitespace_1;
+var hasRequiredTrimComparatorWhitespace;
+
+function requireTrimComparatorWhitespace () {
+	if (hasRequiredTrimComparatorWhitespace) return trimComparatorWhitespace_1;
+	hasRequiredTrimComparatorWhitespace = 1;
+
+	// Reproduce safeRe[COMPARATORTRIM] replacement boundaries, not version
+	// validation. Each end-index finder returns an exclusive end, or its start
+	// on no match.
+	// Positions count from zero. An end of 3 means characters 0, 1, and 2 were read;
+	// range.slice(start, end) gives the matched text, not a converted number.
+	const {
+	  MAX_LENGTH,
+	  MAX_SAFE_BUILD_LENGTH,
+	  WHITESPACE_CHARACTERS,
+	} = requireConstants$6();
+
+	/**
+	 * Remembers the last two rows of digits so their characters need not be reread.
+	 * Positions start at -1 until a row has been found.
+	 *
+	 * @typedef {object} DigitRunCache
+	 * @property {number} start The first character of the most recently found row.
+	 * @property {number} end The position after that row's last character.
+	 * @property {number} previousStart The first character of the previous row.
+	 * @property {number} previousEnd The position after the previous row.
+	 */
+
+	// One entry per UTF-16 code unit keeps membership checks constant-time.
+	const whitespace = new Uint8Array(0x10000);
+	for (const char of WHITESPACE_CHARACTERS) {
+	  whitespace[char.charCodeAt(0)] = 1;
+	}
+
+	/**
+	 * Checks whether a character is whitespace, like a space, tab, or newline.
+	 * Looking past the end of the string returns false.
+	 *
+	 * @param {string|undefined} char One character, or undefined past the string's end.
+	 * @returns {boolean} Whether the character is whitespace.
+	 * @example isWhitespace(' ') // true
+	 * @example isWhitespace('1') // false
+	 */
+	const isWhitespace = char =>
+	  char !== undefined && whitespace[char.charCodeAt(0)] === 1;
+
+	/**
+	 * Checks for v, =, or whitespace before the version number.
+	 * These are historical version prefixes, not range operators:
+	 * < and > are handled separately, as are tilde and caret ranges.
+	 *
+	 * @param {string|undefined} char One character to check.
+	 * @returns {boolean} Whether the character can belong to a version prefix.
+	 * @example isVersionPrefix('=') // true
+	 * @example isVersionPrefix('>') // false
+	 */
+	const isVersionPrefix = char =>
+	  char === 'v' ||
+	  char === '=' ||
+	  isWhitespace(char);
+
+	/**
+	 * Checks whether a character is one of the digits 0 through 9.
+	 *
+	 * @param {string|undefined} char One character to check.
+	 * @returns {boolean} Whether the character is an ASCII digit.
+	 * @example isDigit('7') // true
+	 * @example isDigit('.') // false
+	 */
+	const isDigit = char => char !== undefined && char >= '0' && char <= '9';
+
+	/**
+	 * Checks whether a character is an English letter, uppercase or lowercase.
+	 *
+	 * @param {string|undefined} char One character to check.
+	 * @returns {boolean} Whether the character is an ASCII letter.
+	 * @example isLetter('b') // true
+	 * @example isLetter('7') // false
+	 */
+	const isLetter = char =>
+	  char !== undefined && (
+	    (char >= 'a' && char <= 'z') ||
+	    (char >= 'A' && char <= 'Z')
+	  );
+
+	/**
+	 * Checks for a letter, digit, or hyphen: the characters allowed inside
+	 * prerelease and build names such as beta-1.
+	 *
+	 * @param {string|undefined} char One character to check.
+	 * @returns {boolean} Whether the character can be part of an identifier.
+	 * @example isIdentifierCharacter('-') // true
+	 * @example isIdentifierCharacter('.') // false; dots separate identifiers
+	 */
+	const isIdentifierCharacter = char => isDigit(char) || isLetter(char) || char === '-';
+
+	/**
+	 * Checks whether a version component can begin here: with a digit or
+	 * a wildcard such as x, X, or *.
+	 *
+	 * @param {string|undefined} char One character to check.
+	 * @returns {boolean} Whether a number or wildcard can start with this character.
+	 * @example isVersionStart('x') // true
+	 * @example isVersionStart('v') // false; v belongs to the prefix
+	 */
+	const isVersionStart = char =>
+	  isDigit(char) ||
+	  char === 'x' ||
+	  char === 'X' ||
+	  char === '*';
+
+	/**
+	 * Finds the end of a row of digits, but returns no more than limit digits.
+	 * Remembers the last two rows so looking at them again does not reread them.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position of the first character to check.
+	 * @param {number} limit The most digit characters the returned match can include.
+	 * @param {DigitRunCache} digitRuns Shared cache of digit-run positions, updated in place.
+	 * @returns {number} The position after the matched digits, or start if none match.
+	 * @example findDigitsEndIndex('123abc', 0, 10, digitRuns) // 3, pointing at a
+	 * @example findDigitsEndIndex('123abc', 0, 2, digitRuns) // 2, pointing at the unread 3
+	 */
+	const findDigitsEndIndex = (range, start, limit, digitRuns) => {
+	  if (!isDigit(range[start])) {
+	    return start
+	  }
+	  if (start >= digitRuns.start && start < digitRuns.end) {
+	    return Math.min(start + limit, digitRuns.end)
+	  }
+	  if (start >= digitRuns.previousStart && start < digitRuns.previousEnd) {
+	    return Math.min(start + limit, digitRuns.previousEnd)
+	  }
+	  let end = start + 1;
+	  while (isDigit(range[end])) {
+	    end++;
+	  }
+	  // A failed full version can rewind from its second run to its first.
+	  digitRuns.previousStart = digitRuns.start;
+	  digitRuns.previousEnd = digitRuns.end;
+	  digitRuns.start = start;
+	  digitRuns.end = end;
+	  return Math.min(start + limit, end)
+	};
+
+	/**
+	 * Reads a number using the old regex's length and leading-zero rules.
+	 * Strict mode reads just the first zero in 012; loose mode can read all three.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the number should begin.
+	 * @param {boolean} loose Whether to allow leading zeros.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the matched digits, not their numeric value.
+	 * @example findVersionNumberEndIndex('012', 0, false, digitRuns) // 1
+	 * @example findVersionNumberEndIndex('012', 0, true, digitRuns) // 3
+	 */
+	const findVersionNumberEndIndex = (range, start, loose, digitRuns) => {
+	  if (!loose && range[start] === '0') {
+	    return start + 1
+	  }
+	  // Strict syntax allows an initial nonzero digit plus MAX_LENGTH digits.
+	  return findDigitsEndIndex(range, start, loose ? MAX_LENGTH : MAX_LENGTH + 1, digitRuns)
+	};
+
+	/**
+	 * Reads one piece of a prerelease name, such as beta or 1 in beta.1.
+	 * Tries the letter-or-hyphen form first, then the number-only form.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the identifier should begin.
+	 * @param {boolean} loose Whether numeric identifiers may have leading zeros.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the identifier, or start if none matches.
+	 * @example findPrereleaseIdentifierEndIndex('beta.1', 0, false, digitRuns) // 4, at the dot
+	 * @example findPrereleaseIdentifierEndIndex('001beta', 0, false, digitRuns) // 7
+	 */
+	const findPrereleaseIdentifierEndIndex = (range, start, loose, digitRuns) => {
+	  const digitsEnd = findDigitsEndIndex(range, start, MAX_LENGTH, digitRuns);
+	  // The legacy regex tries a nonnumeric identifier before a numeric one.
+	  if (isLetter(range[digitsEnd]) || range[digitsEnd] === '-') {
+	    let end = digitsEnd + 1;
+	    const limit = end + MAX_SAFE_BUILD_LENGTH;
+	    while (end < limit && isIdentifierCharacter(range[end])) {
+	      end++;
+	    }
+	    return end
+	  }
+	  return findVersionNumberEndIndex(range, start, loose, digitRuns)
+	};
+
+	/**
+	 * Reads a prerelease suffix such as -beta.1, one dot-separated piece at a time.
+	 * Loose mode also allows the name without its opening hyphen.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the suffix should begin, including -.
+	 * @param {boolean} loose Whether the opening hyphen is optional and zeros allowed.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the matched suffix, or start if absent.
+	 * @example findPrereleaseEndIndex('-beta.1+sha', 0, false, digitRuns) // 7, at the plus
+	 * @example findPrereleaseEndIndex('beta', 0, false, digitRuns) // 0; no opening hyphen
+	 */
+	const findPrereleaseEndIndex = (range, start, loose, digitRuns) => {
+	  const hyphen = range[start] === '-';
+	  if (!loose && !hyphen) {
+	    return start
+	  }
+	  const identifierStart = start + (hyphen ? 1 : 0);
+	  let end = findPrereleaseIdentifierEndIndex(range, identifierStart, loose, digitRuns);
+	  if (end === identifierStart) {
+	    if (!loose || !hyphen) {
+	      return start
+	    }
+	    // In loose syntax, a lone hyphen can itself be the identifier.
+	    end = findPrereleaseIdentifierEndIndex(range, start, loose, digitRuns);
+	  }
+	  while (range[end] === '.') {
+	    const next = findPrereleaseIdentifierEndIndex(range, end + 1, loose, digitRuns);
+	    if (next === end + 1) {
+	      break
+	    }
+	    end = next;
+	  }
+	  return end
+	};
+
+	/**
+	 * Reads one build-name piece, such as sha or 123 in +sha.123.
+	 * Stops at a disallowed character or the old regex's length limit.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the identifier should begin.
+	 * @returns {number} The position after the identifier, or start if none matches.
+	 * @example findBuildIdentifierEndIndex('sha.123', 0) // 3, at the dot
+	 * @example findBuildIdentifierEndIndex('001', 0) // 3; leading zeros are allowed
+	 */
+	const findBuildIdentifierEndIndex = (range, start) => {
+	  let end = start;
+	  while (end - start < MAX_SAFE_BUILD_LENGTH && isIdentifierCharacter(range[end])) {
+	    end++;
+	  }
+	  return end
+	};
+
+	/**
+	 * Reads optional build metadata such as +sha.123.
+	 * Leaves the position unchanged if there is no plus sign followed by a name.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the opening + should be.
+	 * @returns {number} The position after the matched metadata, or start if absent.
+	 * @example findBuildEndIndex('+sha.123 <2', 0) // 8, at the space
+	 * @example findBuildEndIndex('+', 0) // 0; a plus sign alone is not a match
+	 */
+	const findBuildEndIndex = (range, start) => {
+	  if (range[start] !== '+') {
+	    return start
+	  }
+	  let end = findBuildIdentifierEndIndex(range, start + 1);
+	  if (end === start + 1) {
+	    return start
+	  }
+	  while (range[end] === '.') {
+	    const next = findBuildIdentifierEndIndex(range, end + 1);
+	    if (next === end + 1) {
+	      break
+	    }
+	    end = next;
+	  }
+	  return end
+	};
+
+	/**
+	 * Reads three numbers separated by dots, then any prerelease and build suffixes.
+	 * Uses loose rules, so forms such as 01.02.03beta can match here.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position of the first number, after any prefix.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the version match, or start if none matches.
+	 * @example findLooseFullVersionEndIndex('1.2.3-beta+sha <2', 0, digitRuns) // 14
+	 * @example findLooseFullVersionEndIndex('1.2', 0, digitRuns) // 0; needs three numbers
+	 */
+	const findLooseFullVersionEndIndex = (range, start, digitRuns) => {
+	  let end = start;
+	  for (let component = 0; component < 3; component++) {
+	    const next = findVersionNumberEndIndex(range, end, true, digitRuns);
+	    if (next === end) {
+	      return start
+	    }
+	    end = next;
+	    if (component < 2) {
+	      if (range[end] !== '.') {
+	        return start
+	      }
+	      end++;
+	    }
+	  }
+	  const prereleaseEnd = findPrereleaseEndIndex(range, end, true, digitRuns);
+	  return findBuildEndIndex(range, prereleaseEnd)
+	};
+
+	/**
+	 * Reads one component of a partial or wildcard version, such as 2 or x in 2.x.
+	 * Numbers use strict leading-zero rules; wildcards take up one character.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position where the component should begin.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the component, or start if none matches.
+	 * @example findPartialVersionComponentEndIndex('2.x', 0, digitRuns) // 1, at the dot
+	 * @example findPartialVersionComponentEndIndex('2.x', 2, digitRuns) // 3, after x
+	 */
+	const findPartialVersionComponentEndIndex = (range, start, digitRuns) => {
+	  if (isDigit(range[start])) {
+	    return findVersionNumberEndIndex(range, start, false, digitRuns)
+	  }
+	  return isVersionStart(range[start]) ? start + 1 : start
+	};
+
+	/**
+	 * Reads up to three components, allowing forms such as 1, 1.2, or 1.x.
+	 * After the third component, also reads any strict prerelease and build suffixes.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position of a number or wildcard, after any prefix.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position after the matched version text.
+	 * @example findPartialVersionEndIndex('1.x <2', 0, digitRuns) // 3, at the space
+	 * @example findPartialVersionEndIndex('1.', 0, digitRuns) // 1; the trailing dot is unread
+	 */
+	const findPartialVersionEndIndex = (range, start, digitRuns) => {
+	  let end = findPartialVersionComponentEndIndex(range, start, digitRuns);
+	  for (let component = 0; component < 2; component++) {
+	    if (range[end] !== '.') {
+	      return end
+	    }
+	    const next = findPartialVersionComponentEndIndex(range, end + 1, digitRuns);
+	    if (next === end + 1) {
+	      return end
+	    }
+	    end = next;
+	  }
+	  const prereleaseEnd = findPrereleaseEndIndex(range, end, false, digitRuns);
+	  return findBuildEndIndex(range, prereleaseEnd)
+	};
+
+	/**
+	 * Finds where a version match ends, without deciding whether the range is valid.
+	 * Tries a loose full version first, then a partial or wildcard version, just
+	 * like the old regex's LOOSEPLAIN and XRANGEPLAIN alternatives.
+	 *
+	 * @param {string} range The text to read; it is not changed.
+	 * @param {number} start The position of a number or wildcard, after any prefix.
+	 * @param {DigitRunCache} digitRuns Shared digit-run cache, updated as needed.
+	 * @returns {number} The position where scanning the next candidate can resume.
+	 * @example findVersionEndIndex('1.2.3 <2', 0, digitRuns) // 5, at the space
+	 * @example findVersionEndIndex('1.x <2', 0, digitRuns) // 3, at the space
+	 */
+	const findVersionEndIndex = (range, start, digitRuns) => {
+	  const fullVersionEnd = findLooseFullVersionEndIndex(range, start, digitRuns);
+	  return fullVersionEnd !== start
+	    ? fullVersionEnd
+	    : findPartialVersionEndIndex(range, start, digitRuns)
+	};
+
+	/**
+	 * Finds the one whitespace character the old replacement would remove.
+	 * Keeps leading whitespace, skips an optional operator, and checks immediately
+	 * after it. Returns -1 if there is nothing to remove.
+	 *
+	 * @param {string} range The text containing a candidate already found by the caller.
+	 * @param {number} matchStart The candidate's position, including leading whitespace.
+	 * @returns {number} The position of the removable whitespace, or -1 if absent.
+	 * @example findRemovableWhitespaceIndex(' > 1', 0) // 2; keep the space at position 0
+	 * @example findRemovableWhitespaceIndex('>1', 0) // -1
+	 */
+	const findRemovableWhitespaceIndex = (range, matchStart) => {
+	  let position = matchStart;
+	  if (isWhitespace(range[position])) {
+	    position++;
+	  }
+	  if (range[position] === '<' || range[position] === '>') {
+	    position++;
+	  }
+	  if (range[position] === '=') {
+	    position++;
+	  }
+	  return isWhitespace(range[position]) ? position : -1
+	};
+
+	/**
+	 * Joins an operator to its version, turning > 1.2.3 into >1.2.3.
+	 * Copies everything else according to the old regex's matching rules.
+	 * Moves forward through prefixes and whole versions to avoid repeatedly
+	 * searching the same characters on long inputs.
+	 *
+	 * @param {string} range The range text to process; the original string is unchanged.
+	 * @returns {string} The range with matched operator whitespace removed.
+	 * @example trimComparatorWhitespace('> 1.2.3 < 2') // '>1.2.3 <2'
+	 * @example trimComparatorWhitespace('> invalid') // '> invalid'
+	 */
+	const trimComparatorWhitespace = range => {
+	  let result = '';
+	  let copyFrom = 0;
+	  let cursor = 0;
+	  const digitRuns = { start: -1, end: -1, previousStart: -1, previousEnd: -1 };
+
+	  while (cursor < range.length) {
+	    const matchStart = cursor;
+	    if (range[cursor] === '<' || range[cursor] === '>') {
+	      cursor++;
+	    } else if (!isVersionPrefix(range[cursor]) && !isVersionStart(range[cursor])) {
+	      cursor++;
+	      continue
+	    }
+
+	    // Consume a v/=/whitespace run once, even when no version follows it.
+	    while (cursor < range.length && isVersionPrefix(range[cursor])) {
+	      cursor++;
+	    }
+	    if (!isVersionStart(range[cursor])) {
+	      continue
+	    }
+
+	    const whitespacePosition = findRemovableWhitespaceIndex(range, matchStart);
+	    if (whitespacePosition !== -1) {
+	      result += range.slice(copyFrom, whitespacePosition);
+	      copyFrom = whitespacePosition + 1;
+	    }
+
+	    // Skip the entire match, so a prerelease's trailing v cannot be
+	    // reconsidered as the prefix of another version.
+	    cursor = findVersionEndIndex(range, cursor, digitRuns);
+	  }
+
+	  return result + range.slice(copyFrom)
+	};
+
+	trimComparatorWhitespace_1 = trimComparatorWhitespace;
+	return trimComparatorWhitespace_1;
+}
+
 var range;
 var hasRequiredRange;
 
@@ -37226,7 +38058,7 @@ function requireRange () {
 	    debug('hyphen replace', range);
 
 	    // `> 1.2.3 < 1.2.5` => `>1.2.3 <1.2.5`
-	    range = range.replace(re[t.COMPARATORTRIM], comparatorTrimReplace);
+	    range = trimComparatorWhitespace(range);
 	    debug('comparator trim', range);
 
 	    // `~ 1.2.3` => `~1.2.3`
@@ -37331,11 +38163,11 @@ function requireRange () {
 	const Comparator = requireComparator();
 	const debug = requireDebug();
 	const SemVer = requireSemver$1();
+	const trimComparatorWhitespace = requireTrimComparatorWhitespace();
 	const {
 	  safeRe: re,
 	  src,
 	  t,
-	  comparatorTrimReplace,
 	  tildeTrimReplace,
 	  caretTrimReplace,
 	} = requireRe();
@@ -38726,7 +39558,7 @@ function downloadToolAttempt(url, dest, auth, headers) {
             throw err;
         }
         // Download the response body
-        const pipeline = require$$6$1.promisify(require$$1$2.pipeline);
+        const pipeline = util$i.promisify(require$$1$2.pipeline);
         const responseMessageFactory = _getGlobal('TEST_DOWNLOAD_TOOL_RESPONSE_MESSAGE_FACTORY', () => response.message);
         const readStream = responseMessageFactory();
         let succeeded = false;
@@ -39245,7 +40077,7 @@ function requireConstants$5 () {
 	return constants$5;
 }
 
-var version$1 = "1.14.5";
+var version$1 = "1.14.7";
 var require$$12 = {
 	version: version$1};
 
@@ -39504,7 +40336,6 @@ function requireMetadata () {
 	class Metadata {
 	    constructor(options = {}) {
 	        this.internalRepr = new Map();
-	        this.opaqueData = new Map();
 	        this.options = options;
 	    }
 	    /**
@@ -39614,15 +40445,17 @@ function requireMetadata () {
 	     * Creates an OutgoingHttpHeaders object that can be used with the http2 API.
 	     */
 	    toHttp2Headers() {
-	        // NOTE: Node <8.9 formats http2 headers incorrectly.
 	        const result = {};
 	        for (const [key, values] of this.internalRepr) {
 	            if (key.startsWith(':')) {
 	                continue;
 	            }
-	            // We assume that the user's interaction with this object is limited to
-	            // through its public API (i.e. keys and values are already validated).
-	            result[key] = values.map(bufToString);
+	            if (values.length === 1) {
+	                result[key] = bufToString(values[0]);
+	            }
+	            else {
+	                result[key] = values.map(bufToString);
+	            }
 	        }
 	        return result;
 	    }
@@ -39646,6 +40479,9 @@ function requireMetadata () {
 	     * @param value
 	     */
 	    setOpaque(key, value) {
+	        if (!this.opaqueData) {
+	            this.opaqueData = new Map();
+	        }
 	        this.opaqueData.set(key, value);
 	    }
 	    /**
@@ -39654,7 +40490,8 @@ function requireMetadata () {
 	     * @returns
 	     */
 	    getOpaque(key) {
-	        return this.opaqueData.get(key);
+	        var _a;
+	        return (_a = this.opaqueData) === null || _a === void 0 ? void 0 : _a.get(key);
 	    }
 	    /**
 	     * Returns a new Metadata object based fields in a given IncomingHttpHeaders
@@ -39737,6 +40574,7 @@ function requireCallCredentials () {
 	 */
 	Object.defineProperty(callCredentials, "__esModule", { value: true });
 	callCredentials.CallCredentials = void 0;
+	callCredentials.isEmptyCallCredentials = isEmptyCallCredentials;
 	const metadata_1 = requireMetadata();
 	function isCurrentOauth2Client(client) {
 	    return ('getRequestHeaders' in client &&
@@ -39813,6 +40651,9 @@ function requireCallCredentials () {
 	        return base;
 	    }
 	    compose(other) {
+	        if (other instanceof EmptyCallCredentials) {
+	            return this;
+	        }
 	        return new ComposedCallCredentials(this.creds.concat([other]));
 	    }
 	    _equals(other) {
@@ -39845,6 +40686,9 @@ function requireCallCredentials () {
 	        });
 	    }
 	    compose(other) {
+	        if (other instanceof EmptyCallCredentials) {
+	            return this;
+	        }
 	        return new ComposedCallCredentials([this, other]);
 	    }
 	    _equals(other) {
@@ -39869,6 +40713,9 @@ function requireCallCredentials () {
 	    _equals(other) {
 	        return other instanceof EmptyCallCredentials;
 	    }
+	}
+	function isEmptyCallCredentials(callCredentials) {
+	    return callCredentials instanceof EmptyCallCredentials;
 	}
 	
 	return callCredentials;
@@ -39949,6 +40796,8 @@ function requireUriParser () {
 	uriParser.splitHostPort = splitHostPort;
 	uriParser.combineHostPort = combineHostPort;
 	uriParser.uriToString = uriToString;
+	uriParser.extractServiceName = extractServiceName;
+	uriParser.computeServiceUrl = computeServiceUrl;
 	/*
 	 * The groups correspond to URI parts as follows:
 	 * 1. scheme
@@ -40050,6 +40899,31 @@ function requireUriParser () {
 	    }
 	    result += uri.path;
 	    return result;
+	}
+	/**
+	 * Extracts the service name from a gRPC method path (e.g.
+	 * "/package.Service/Method" -> "package.Service").
+	 */
+	function extractServiceName(methodName) {
+	    const firstSlashIndex = methodName.indexOf('/');
+	    if (firstSlashIndex === -1) {
+	        return '';
+	    }
+	    const secondSlashIndex = methodName.indexOf('/', firstSlashIndex + 1);
+	    if (secondSlashIndex === -1) {
+	        return methodName.substring(firstSlashIndex + 1);
+	    }
+	    return methodName.substring(firstSlashIndex + 1, secondSlashIndex);
+	}
+	/**
+	 * Computes the service URL used by call credentials (e.g.
+	 * "https://hostname/serviceName").
+	 */
+	function computeServiceUrl(host, methodName) {
+	    var _a, _b;
+	    const serviceName = extractServiceName(methodName);
+	    const hostname = (_b = (_a = splitHostPort(host)) === null || _a === void 0 ? void 0 : _a.host) !== null && _b !== void 0 ? _b : 'localhost';
+	    return `https://${hostname}/${serviceName}`;
 	}
 	
 	return uriParser;
@@ -40268,6 +41142,7 @@ function requireChannelCredentials () {
 	        return other instanceof InsecureChannelCredentialsImpl;
 	    }
 	    _createSecureConnector(channelTarget, options, callCredentials) {
+	        const credentials = callCredentials !== null && callCredentials !== void 0 ? callCredentials : call_credentials_1.CallCredentials.createEmpty();
 	        return {
 	            connect(socket) {
 	                return Promise.resolve({
@@ -40279,7 +41154,7 @@ function requireChannelCredentials () {
 	                return Promise.resolve();
 	            },
 	            getCallCredentials: () => {
-	                return callCredentials !== null && callCredentials !== void 0 ? callCredentials : call_credentials_1.CallCredentials.createEmpty();
+	                return credentials;
 	            },
 	            destroy() { }
 	        };
@@ -41691,6 +42566,7 @@ function requireResolvingLoadBalancer () {
 	 */
 	Object.defineProperty(resolvingLoadBalancer, "__esModule", { value: true });
 	resolvingLoadBalancer.ResolvingLoadBalancer = void 0;
+	resolvingLoadBalancer.getDefaultConfigSelector = getDefaultConfigSelector;
 	const load_balancer_1 = requireLoadBalancer();
 	const service_config_1 = requireServiceConfig();
 	const connectivity_state_1 = requireConnectivityState();
@@ -41745,40 +42621,47 @@ function requireResolvingLoadBalancer () {
 	    }
 	    return null;
 	}
+	const MAX_CACHED_METHOD_CONFIGS = 100;
 	function getDefaultConfigSelector(serviceConfig) {
+	    const methodConfigCache = new Map();
 	    return {
-	        invoke(methodName, metadata) {
+	        invoke(methodName, metadata, channelId) {
 	            var _a, _b;
-	            const splitName = methodName.split('/').filter(x => x.length > 0);
-	            const service = (_a = splitName[0]) !== null && _a !== void 0 ? _a : '';
-	            const method = (_b = splitName[1]) !== null && _b !== void 0 ? _b : '';
-	            if (serviceConfig && serviceConfig.methodConfig) {
-	                /* Check for the following in order, and return the first method
-	                * config that matches:
-	                * 1. A name that exactly matches the service and method
-	                * 2. A name with no method set that matches the service
-	                * 3. An empty name
-	                */
-	                for (const matchLevel of NAME_MATCH_LEVEL_ORDER) {
-	                    const matchingConfig = findMatchingConfig(service, method, serviceConfig.methodConfig, matchLevel);
-	                    if (matchingConfig) {
-	                        return {
-	                            methodConfig: matchingConfig,
-	                            pickInformation: {},
-	                            status: constants_1.Status.OK,
-	                            dynamicFilterFactories: [],
-	                        };
+	            let matchingConfig = methodConfigCache.get(methodName);
+	            if (matchingConfig === undefined) {
+	                const splitName = methodName.split('/').filter(x => x.length > 0);
+	                const service = (_a = splitName[0]) !== null && _a !== void 0 ? _a : '';
+	                const method = (_b = splitName[1]) !== null && _b !== void 0 ? _b : '';
+	                matchingConfig = { name: [] };
+	                if (serviceConfig && serviceConfig.methodConfig) {
+	                    /* Check for the following in order, and return the first method
+	                     * config that matches:
+	                     * 1. A name that exactly matches the service and method
+	                     * 2. A name with no method set that matches the service
+	                     * 3. An empty name
+	                     */
+	                    for (const matchLevel of NAME_MATCH_LEVEL_ORDER) {
+	                        const foundConfig = findMatchingConfig(service, method, serviceConfig.methodConfig, matchLevel);
+	                        if (foundConfig) {
+	                            matchingConfig = foundConfig;
+	                            break;
+	                        }
 	                    }
+	                }
+	                if (methodConfigCache.size < MAX_CACHED_METHOD_CONFIGS) {
+	                    methodConfigCache.set(methodName, matchingConfig);
 	                }
 	            }
 	            return {
-	                methodConfig: { name: [] },
+	                methodConfig: matchingConfig,
 	                pickInformation: {},
 	                status: constants_1.Status.OK,
 	                dynamicFilterFactories: [],
 	            };
 	        },
-	        unref() { }
+	        unref() {
+	            methodConfigCache.clear();
+	        }
 	    };
 	}
 	class ResolvingLoadBalancer {
@@ -60331,6 +61214,7 @@ function requireChannelz () {
 	Object.defineProperty(channelz, "__esModule", { value: true });
 	channelz.registerChannelzSocket = channelz.registerChannelzServer = channelz.registerChannelzSubchannel = channelz.registerChannelzChannel = channelz.ChannelzCallTrackerStub = channelz.ChannelzCallTracker = channelz.ChannelzChildrenTrackerStub = channelz.ChannelzChildrenTracker = channelz.ChannelzTrace = channelz.ChannelzTraceStub = void 0;
 	channelz.unregisterChannelzRef = unregisterChannelzRef;
+	channelz.dateToProtoTimestamp = dateToProtoTimestamp;
 	channelz.getChannelzHandlers = getChannelzHandlers;
 	channelz.getChannelzServiceDefinition = getChannelzServiceDefinition;
 	channelz.setup = setup;
@@ -60490,7 +61374,7 @@ function requireChannelz () {
 	    }
 	    addCallStarted() {
 	        this.callsStarted += 1;
-	        this.lastCallStartedTimestamp = new Date();
+	        this.lastCallStartedTimestamp = Date.now();
 	    }
 	    addCallSucceeded() {
 	        this.callsSucceeded += 1;
@@ -60633,12 +61517,12 @@ function requireChannelz () {
 	    }
 	}
 	function dateToProtoTimestamp(date) {
-	    if (!date) {
+	    if (date === null || date === undefined) {
 	        return null;
 	    }
-	    const millisSinceEpoch = date.getTime();
+	    const millisSinceEpoch = typeof date === 'number' ? date : date.getTime();
 	    return {
-	        seconds: (millisSinceEpoch / 1000) | 0,
+	        seconds: Math.floor(millisSinceEpoch / 1000),
 	        nanos: (millisSinceEpoch % 1000) * 1000000,
 	    };
 	}
@@ -61442,7 +62326,7 @@ function requireDeadline () {
 	    ['H', 60 * 60 * 1000],
 	];
 	function getDeadlineTimeoutString(deadline) {
-	    const now = new Date().getTime();
+	    const now = Date.now();
 	    if (deadline instanceof Date) {
 	        deadline = deadline.getTime();
 	    }
@@ -61473,7 +62357,7 @@ function requireDeadline () {
 	 */
 	function getRelativeTimeout(deadline) {
 	    const deadlineMs = deadline instanceof Date ? deadline.getTime() : deadline;
-	    const now = new Date().getTime();
+	    const now = Date.now();
 	    const timeout = deadlineMs - now;
 	    if (timeout < 0) {
 	        return 0;
@@ -61507,7 +62391,9 @@ function requireDeadline () {
 	 * @returns
 	 */
 	function formatDateDifference(startDate, endDate) {
-	    return ((endDate.getTime() - startDate.getTime()) / 1000).toFixed(3) + 's';
+	    const startMs = typeof startDate === 'number' ? startDate : startDate.getTime();
+	    const endMs = typeof endDate === 'number' ? endDate : endDate.getTime();
+	    return ((endMs - startMs) / 1000).toFixed(3) + 's';
 	}
 	
 	return deadline;
@@ -61640,7 +62526,6 @@ function requireSingleSubchannelChannel () {
 	const uri_parser_1 = requireUriParser();
 	class SubchannelCallWrapper {
 	    constructor(subchannel, method, filterStackFactory, options, callNumber) {
-	        var _a, _b;
 	        this.subchannel = subchannel;
 	        this.method = method;
 	        this.options = options;
@@ -61652,18 +62537,7 @@ function requireSingleSubchannelChannel () {
 	        this.pendingStatus = null;
 	        this.readFilterPending = false;
 	        this.writeFilterPending = false;
-	        const splitPath = this.method.split('/');
-	        let serviceName = '';
-	        /* The standard path format is "/{serviceName}/{methodName}", so if we split
-	          * by '/', the first item should be empty and the second should be the
-	          * service name */
-	        if (splitPath.length >= 2) {
-	            serviceName = splitPath[1];
-	        }
-	        const hostname = (_b = (_a = (0, uri_parser_1.splitHostPort)(this.options.host)) === null || _a === void 0 ? void 0 : _a.host) !== null && _b !== void 0 ? _b : 'localhost';
-	        /* Currently, call credentials are only allowed on HTTPS connections, so we
-	          * can assume that the scheme is "https" */
-	        this.serviceUrl = `https://${hostname}/${serviceName}`;
+	        this.serviceUrl = (0, uri_parser_1.computeServiceUrl)(this.options.host, this.method);
 	        const timeout = (0, deadline_1.getRelativeTimeout)(options.deadline);
 	        if (timeout !== Infinity) {
 	            if (timeout <= 0) {
@@ -62722,7 +63596,7 @@ function requireHttp_proxy () {
 	const logging = requireLogging();
 	const subchannel_address_1 = requireSubchannelAddress();
 	const uri_parser_1 = requireUriParser();
-	const url_1 = require$$6$2;
+	const url_1 = require$$6$1;
 	const resolver_dns_1 = requireResolverDns();
 	const TRACER_NAME = 'proxy';
 	function trace(text) {
@@ -63515,21 +64389,23 @@ function requireSubchannelCall () {
 	        catch (e) {
 	            metadata = new metadata_1.Metadata();
 	        }
-	        const metadataMap = metadata.getMap();
+	        const statusValues = metadata.get('grpc-status');
 	        let status;
-	        if (typeof metadataMap['grpc-status'] === 'string') {
-	            const receivedStatus = Number(metadataMap['grpc-status']);
+	        if (statusValues.length > 0 && typeof statusValues[0] === 'string') {
+	            const receivedStatus = Number(statusValues[0]);
 	            if (this.traceEnabled) {
 	                this.trace('received status code ' + receivedStatus + ' from server');
 	            }
 	            metadata.remove('grpc-status');
 	            let details = '';
-	            if (typeof metadataMap['grpc-message'] === 'string') {
+	            const messageValues = metadata.get('grpc-message');
+	            if (messageValues.length > 0 && typeof messageValues[0] === 'string') {
+	                const messageString = messageValues[0];
 	                try {
-	                    details = decodeURI(metadataMap['grpc-message']);
+	                    details = decodeURI(messageString);
 	                }
-	                catch (e) {
-	                    details = metadataMap['grpc-message'];
+	                catch (error) {
+	                    details = messageString;
 	                }
 	                metadata.remove('grpc-message');
 	                if (this.traceEnabled) {
@@ -63539,7 +64415,7 @@ function requireSubchannelCall () {
 	            status = {
 	                code: receivedStatus,
 	                details: details,
-	                metadata: metadata
+	                metadata: metadata,
 	            };
 	        }
 	        else if (this.httpStatusCode) {
@@ -63550,7 +64426,7 @@ function requireSubchannelCall () {
 	            status = {
 	                code: constants_1.Status.UNKNOWN,
 	                details: 'No status information received',
-	                metadata: metadata
+	                metadata: metadata,
 	            };
 	        }
 	        // This is a no-op if the call was already ended when handling headers.
@@ -63649,7 +64525,12 @@ function requireSubchannelCall () {
 	                    code = constants_1.Status.INTERNAL;
 	                }
 	                if (error) {
-	                    this.cancelWithStatus(code, `Write error: ${error.message}`);
+	                    this.endCall({
+	                        code,
+	                        details: `Write error: ${error.message}`,
+	                        metadata: new metadata_1.Metadata(),
+	                        rstCode: this.http2Stream.rstCode,
+	                    });
 	                }
 	                (_a = context.callback) === null || _a === void 0 ? void 0 : _a.call(context);
 	            });
@@ -64143,13 +65024,13 @@ function requireTransport () {
 	                addMessageSent: () => {
 	                    var _a;
 	                    this.messagesSent += 1;
-	                    this.lastMessageSentTimestamp = new Date();
+	                    this.lastMessageSentTimestamp = Date.now();
 	                    (_a = subchannelCallStatsTracker.addMessageSent) === null || _a === void 0 ? void 0 : _a.call(subchannelCallStatsTracker);
 	                },
 	                addMessageReceived: () => {
 	                    var _a;
 	                    this.messagesReceived += 1;
-	                    this.lastMessageReceivedTimestamp = new Date();
+	                    this.lastMessageReceivedTimestamp = Date.now();
 	                    (_a = subchannelCallStatsTracker.addMessageReceived) === null || _a === void 0 ? void 0 : _a.call(subchannelCallStatsTracker);
 	                },
 	                onCallEnd: status => {
@@ -64555,19 +65436,19 @@ function requireLoadBalancingCall () {
 	 */
 	Object.defineProperty(loadBalancingCall, "__esModule", { value: true });
 	loadBalancingCall.LoadBalancingCall = void 0;
+	const call_credentials_1 = requireCallCredentials();
 	const connectivity_state_1 = requireConnectivityState();
 	const constants_1 = requireConstants$5();
 	const deadline_1 = requireDeadline();
 	const metadata_1 = requireMetadata();
 	const picker_1 = requirePicker();
-	const uri_parser_1 = requireUriParser();
 	const logging = requireLogging();
 	const control_plane_status_1 = requireControlPlaneStatus();
 	const http2 = require$$0$9;
 	const TRACER_NAME = 'load_balancing_call';
+	const RESOLVED_EMPTY_METADATA = Promise.resolve(undefined);
 	class LoadBalancingCall {
 	    constructor(channel, callConfig, methodName, host, credentials, deadline, callNumber) {
-	        var _a, _b;
 	        this.channel = channel;
 	        this.callConfig = callConfig;
 	        this.methodName = methodName;
@@ -64584,24 +65465,13 @@ function requireLoadBalancingCall () {
 	        this.listener = null;
 	        this.onCallEnded = null;
 	        this.childStartTime = null;
-	        const splitPath = this.methodName.split('/');
-	        let serviceName = '';
-	        /* The standard path format is "/{serviceName}/{methodName}", so if we split
-	         * by '/', the first item should be empty and the second should be the
-	         * service name */
-	        if (splitPath.length >= 2) {
-	            serviceName = splitPath[1];
-	        }
-	        const hostname = (_b = (_a = (0, uri_parser_1.splitHostPort)(this.host)) === null || _a === void 0 ? void 0 : _a.host) !== null && _b !== void 0 ? _b : 'localhost';
-	        /* Currently, call credentials are only allowed on HTTPS connections, so we
-	         * can assume that the scheme is "https" */
-	        this.serviceUrl = `https://${hostname}/${serviceName}`;
-	        this.startTime = new Date();
+	        this.serviceUrl = this.channel.getServiceUrl(this.host, this.methodName);
+	        this.startTime = Date.now();
 	    }
 	    getDeadlineInfo() {
 	        var _a, _b;
 	        const deadlineInfo = [];
-	        if (this.childStartTime) {
+	        if (this.childStartTime !== null) {
 	            if (this.childStartTime > this.startTime) {
 	                if ((_a = this.metadata) === null || _a === void 0 ? void 0 : _a.getOptions().waitForReady) {
 	                    deadlineInfo.push('wait_for_ready');
@@ -64645,13 +65515,21 @@ function requireLoadBalancingCall () {
 	                    ' details="' +
 	                    status.details +
 	                    '" start time=' +
-	                    this.startTime.toISOString());
+	                    new Date(this.startTime).toISOString());
 	            }
 	            const finalStatus = Object.assign(Object.assign({}, status), { progress });
 	            (_a = this.listener) === null || _a === void 0 ? void 0 : _a.onReceiveStatus(finalStatus);
 	            (_b = this.onCallEnded) === null || _b === void 0 ? void 0 : _b.call(this, finalStatus.code, finalStatus.details, finalStatus.metadata);
 	            this.channel.removeCallFromPickQueue(this);
 	        }
+	    }
+	    generateCallCredentialsMetadata(callCredentials) {
+	        return (0, call_credentials_1.isEmptyCallCredentials)(callCredentials)
+	            ? RESOLVED_EMPTY_METADATA
+	            : callCredentials.generateMetadata({
+	                method_name: this.methodName,
+	                service_url: this.serviceUrl,
+	            });
 	    }
 	    doPick() {
 	        var _a, _b;
@@ -64676,9 +65554,7 @@ function requireLoadBalancingCall () {
 	        }
 	        switch (pickResult.pickResultType) {
 	            case picker_1.PickResultType.COMPLETE:
-	                const combinedCallCredentials = this.credentials.compose(pickResult.subchannel.getCallCredentials());
-	                combinedCallCredentials
-	                    .generateMetadata({ method_name: this.methodName, service_url: this.serviceUrl })
+	                this.generateCallCredentialsMetadata(this.credentials.compose(pickResult.subchannel.getCallCredentials()))
 	                    .then(credsMetadata => {
 	                    var _a;
 	                    /* If this call was cancelled (e.g. by the deadline) before
@@ -64688,7 +65564,9 @@ function requireLoadBalancingCall () {
 	                        this.trace('Credentials metadata generation finished after call ended');
 	                        return;
 	                    }
-	                    finalMetadata.merge(credsMetadata);
+	                    if (credsMetadata) {
+	                        finalMetadata.merge(credsMetadata);
+	                    }
 	                    if (finalMetadata.get('authorization').length > 1) {
 	                        this.outputStatus({
 	                            code: constants_1.Status.INTERNAL,
@@ -64734,7 +65612,7 @@ function requireLoadBalancingCall () {
 	                                }
 	                            },
 	                        }, this.callNumber);
-	                        this.childStartTime = new Date();
+	                        this.childStartTime = Date.now();
 	                    }
 	                    catch (error) {
 	                        if (this.traceEnabled) {
@@ -64912,7 +65790,7 @@ function requireResolvingCall () {
 	        this.metadata = null;
 	        this.listener = null;
 	        this.statusWatchers = [];
-	        this.deadlineTimer = setTimeout(() => { }, 0);
+	        this.deadlineTimer = null;
 	        this.filterStack = null;
 	        this.deadlineStartTime = null;
 	        this.configReceivedTime = null;
@@ -64951,8 +65829,11 @@ function requireResolvingCall () {
 	        }
 	    }
 	    runDeadlineTimer() {
-	        clearTimeout(this.deadlineTimer);
-	        this.deadlineStartTime = new Date();
+	        if (this.deadlineTimer) {
+	            clearTimeout(this.deadlineTimer);
+	            this.deadlineTimer = null;
+	        }
+	        this.deadlineStartTime = Date.now();
 	        if (this.traceEnabled) {
 	            this.trace('Deadline: ' + (0, deadline_1.deadlineToString)(this.deadline));
 	        }
@@ -64962,18 +65843,19 @@ function requireResolvingCall () {
 	                this.trace('Deadline will be reached in ' + timeout + 'ms');
 	            }
 	            const handleDeadline = () => {
-	                if (!this.deadlineStartTime) {
+	                this.deadlineTimer = null;
+	                if (this.deadlineStartTime === null) {
 	                    this.cancelWithStatus(constants_1.Status.DEADLINE_EXCEEDED, 'Deadline exceeded');
 	                    return;
 	                }
 	                const deadlineInfo = [];
-	                const deadlineEndTime = new Date();
+	                const deadlineEndTime = Date.now();
 	                deadlineInfo.push(`Deadline exceeded after ${(0, deadline_1.formatDateDifference)(this.deadlineStartTime, deadlineEndTime)}`);
-	                if (this.configReceivedTime) {
+	                if (this.configReceivedTime !== null) {
 	                    if (this.configReceivedTime > this.deadlineStartTime) {
 	                        deadlineInfo.push(`name resolution: ${(0, deadline_1.formatDateDifference)(this.deadlineStartTime, this.configReceivedTime)}`);
 	                    }
-	                    if (this.childStartTime) {
+	                    if (this.childStartTime !== null) {
 	                        if (this.childStartTime > this.configReceivedTime) {
 	                            deadlineInfo.push(`metadata filters: ${(0, deadline_1.formatDateDifference)(this.configReceivedTime, this.childStartTime)}`);
 	                        }
@@ -65004,7 +65886,10 @@ function requireResolvingCall () {
 	            if (!this.filterStack) {
 	                this.filterStack = this.filterStackFactory.createFilter();
 	            }
-	            clearTimeout(this.deadlineTimer);
+	            if (this.deadlineTimer) {
+	                clearTimeout(this.deadlineTimer);
+	                this.deadlineTimer = null;
+	            }
 	            const filteredStatus = this.filterStack.receiveTrailers(status);
 	            if (this.traceEnabled) {
 	                this.trace('ended with status: code=' +
@@ -65059,7 +65944,7 @@ function requireResolvingCall () {
 	            return;
 	        }
 	        // configResult.type === 'SUCCESS'
-	        this.configReceivedTime = new Date();
+	        this.configReceivedTime = Date.now();
 	        const config = configResult.config;
 	        if (config.status !== constants_1.Status.OK) {
 	            const { code, details } = (0, control_plane_status_1.restrictControlPlaneStatusCode)(config.status, 'Failed to route call to method ' + this.method);
@@ -65071,10 +65956,9 @@ function requireResolvingCall () {
 	            return;
 	        }
 	        if (config.methodConfig.timeout) {
-	            const configDeadline = new Date();
-	            configDeadline.setSeconds(configDeadline.getSeconds() + config.methodConfig.timeout.seconds);
-	            configDeadline.setMilliseconds(configDeadline.getMilliseconds() +
+	            const timeoutMs = Math.floor(config.methodConfig.timeout.seconds * 1000 +
 	                config.methodConfig.timeout.nanos / 1000000);
+	            const configDeadline = Date.now() + timeoutMs;
 	            this.deadline = (0, deadline_1.minDeadline)(this.deadline, configDeadline);
 	            this.runDeadlineTimer();
 	        }
@@ -65085,7 +65969,7 @@ function requireResolvingCall () {
 	            if (this.traceEnabled) {
 	                this.trace('Created child [' + this.child.getCallNumber() + ']');
 	            }
-	            this.childStartTime = new Date();
+	            this.childStartTime = Date.now();
 	            this.child.start(filteredMetadata, {
 	                onReceiveMetadata: metadata => {
 	                    this.trace('Received metadata');
@@ -65346,6 +66230,7 @@ function requireRetryingCall () {
 	         */
 	        this.attempts = 0;
 	        this.hedgingTimer = null;
+	        this.retryTimer = null;
 	        this.committedCallIndex = null;
 	        this.initialRetryBackoffSec = 0;
 	        this.nextRetryBackoffSec = 0;
@@ -65368,7 +66253,7 @@ function requireRetryingCall () {
 	            this.state = 'TRANSPARENT_ONLY';
 	            this.maxAttempts = 1;
 	        }
-	        this.startTime = new Date();
+	        this.startTime = Date.now();
 	    }
 	    getDeadlineInfo() {
 	        if (this.underlyingCalls.length === 0) {
@@ -65403,7 +66288,7 @@ function requireRetryingCall () {
 	                ' details="' +
 	                statusObject.details +
 	                '" start time=' +
-	                this.startTime.toISOString());
+	                new Date(this.startTime).toISOString());
 	        }
 	        this.bufferTracker.freeAll(this.callNumber);
 	        this.writeBufferOffset = this.writeBufferOffset + this.writeBuffer.length;
@@ -65421,6 +66306,18 @@ function requireRetryingCall () {
 	    cancelWithStatus(status, details) {
 	        if (this.traceEnabled) {
 	            this.trace('cancelWithStatus code: ' + status + ' details: "' + details + '"');
+	        }
+	        /* No new attempt may start after cancellation. Otherwise a pending retry
+	         * or hedging timer would start one, opening a stream that nothing will
+	         * ever end. */
+	        this.state = 'NO_RETRY';
+	        if (this.retryTimer) {
+	            clearTimeout(this.retryTimer);
+	            this.retryTimer = null;
+	        }
+	        if (this.hedgingTimer) {
+	            clearTimeout(this.hedgingTimer);
+	            this.hedgingTimer = null;
 	        }
 	        this.reportStatus({ code: status, details, metadata: new metadata_1.Metadata() });
 	        for (const { call } of this.underlyingCalls) {
@@ -65561,8 +66458,9 @@ function requireRetryingCall () {
 	            retryDelayMs = pushback;
 	            this.nextRetryBackoffSec = this.initialRetryBackoffSec;
 	        }
-	        setTimeout(() => {
+	        this.retryTimer = setTimeout(() => {
 	            var _a, _b;
+	            this.retryTimer = null;
 	            if (this.state !== 'RETRY') {
 	                callback(false);
 	                return;
@@ -65761,11 +66659,12 @@ function requireRetryingCall () {
 	            state: 'ACTIVE',
 	            call: child,
 	            nextMessageToSend: 0,
-	            startTime: new Date(),
+	            startTime: Date.now(),
 	        });
 	        const previousAttempts = this.attempts - 1;
-	        const initialMetadata = this.initialMetadata.clone();
+	        let initialMetadata = this.initialMetadata;
 	        if (previousAttempts > 0) {
+	            initialMetadata = initialMetadata.clone();
 	            initialMetadata.set(PREVIONS_RPC_ATTEMPTS_METADATA_KEY, `${previousAttempts}`);
 	        }
 	        let receivedMetadata = false;
@@ -66253,6 +67152,12 @@ function requireInternalChannel () {
 		         * 0 and MAX_SAFE_INTEGER.
 		         */
 		        this.randomChannelId = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
+		        /**
+		         * Two-level cache mapping host to method name to precomputed service URL
+		         * (`https://${hostname}/${serviceName}`) used by call credentials. Nested
+		         * maps avoid intermediate composite key string allocations on the hot path.
+		         */
+		        this.serviceUrlCache = new Map();
 		        if (typeof target !== 'string') {
 		            throw new TypeError('Channel target must be a string');
 		        }
@@ -66404,7 +67309,7 @@ function requireInternalChannel () {
 		                'Channel constructed \n' +
 		                ((_f = error.stack) === null || _f === void 0 ? void 0 : _f.substring(error.stack.indexOf('\n') + 1)));
 		        }
-		        this.lastActivityTimestamp = new Date();
+		        this.lastActivityTimestamp = Date.now();
 		    }
 		    get traceEnabled() {
 		        return (0, logging_1.isTracerEnabled)('channel');
@@ -66558,8 +67463,8 @@ function requireInternalChannel () {
 		                this.startIdleTimeout(this.idleTimeoutMs);
 		                return;
 		            }
-		            const now = new Date();
-		            const timeSinceLastActivity = now.valueOf() - this.lastActivityTimestamp.valueOf();
+		            const now = Date.now();
+		            const timeSinceLastActivity = now - this.lastActivityTimestamp;
 		            if (timeSinceLastActivity >= this.idleTimeoutMs) {
 		                this.trace('Idle timer triggered after ' +
 		                    this.idleTimeoutMs +
@@ -66598,8 +67503,34 @@ function requireInternalChannel () {
 		            }
 		        }
 		        this.callCount -= 1;
-		        this.lastActivityTimestamp = new Date();
+		        this.lastActivityTimestamp = Date.now();
 		        this.maybeStartIdleTimer();
+		    }
+		    /**
+		     * Returns the precomputed service URL (`https://${hostname}/${serviceName}`)
+		     * for the given host and method, using a bounded cache to avoid parsing on
+		     * every RPC.
+		     */
+		    getServiceUrl(host, methodName) {
+		        let methodMap = this.serviceUrlCache.get(host);
+		        if (methodMap === undefined) {
+		            if (this.serviceUrlCache.size < InternalChannel.MAX_CACHED_HOSTS) {
+		                methodMap = new Map();
+		                this.serviceUrlCache.set(host, methodMap);
+		            }
+		        }
+		        if (methodMap !== undefined) {
+		            const serviceUrl = methodMap.get(methodName);
+		            if (serviceUrl !== undefined) {
+		                return serviceUrl;
+		            }
+		            const computedServiceUrl = (0, uri_parser_1.computeServiceUrl)(host, methodName);
+		            if (methodMap.size < InternalChannel.MAX_METHODS_PER_HOST) {
+		                methodMap.set(methodName, computedServiceUrl);
+		            }
+		            return computedServiceUrl;
+		        }
+		        return (0, uri_parser_1.computeServiceUrl)(host, methodName);
 		    }
 		    createLoadBalancingCall(callConfig, method, host, credentials, deadline, callNumber) {
 		        const finalCallNumber = callNumber !== null && callNumber !== void 0 ? callNumber : (0, call_number_1.getNextCallNumber)();
@@ -66671,6 +67602,7 @@ function requireInternalChannel () {
 		        this.subchannelPool.unrefUnusedSubchannels();
 		        (_a = this.configSelector) === null || _a === void 0 ? void 0 : _a.unref();
 		        this.configSelector = null;
+		        this.serviceUrlCache.clear();
 		    }
 		    getTarget() {
 		        return (0, uri_parser_1.uriToString)(this.target);
@@ -66679,7 +67611,7 @@ function requireInternalChannel () {
 		        const connectivityState = this.connectivityState;
 		        if (tryToConnect) {
 		            this.resolvingLoadBalancer.exitIdle();
-		            this.lastActivityTimestamp = new Date();
+		            this.lastActivityTimestamp = Date.now();
 		            this.maybeStartIdleTimer();
 		        }
 		        return connectivityState;
@@ -66733,6 +67665,14 @@ function requireInternalChannel () {
 		    }
 		}
 		exports.InternalChannel = InternalChannel;
+		/**
+		 * Maximum number of distinct hosts to cache service URLs for on this channel.
+		 */
+		InternalChannel.MAX_CACHED_HOSTS = 5;
+		/**
+		 * Maximum number of distinct method paths to cache per host.
+		 */
+		InternalChannel.MAX_METHODS_PER_HOST = 100;
 		
 	} (internalChannel));
 	return internalChannel;
@@ -67822,6 +68762,7 @@ function requireServerInterceptors () {
 	const logging = requireLogging();
 	const tls_1 = require$$1$3;
 	const orca_1 = requireOrca();
+	const environment_1 = requireEnvironment();
 	const TRACER_NAME = 'server_call';
 	function trace(text) {
 	    logging.trace(constants_1.LogVerbosity.DEBUG, TRACER_NAME, text);
@@ -68235,8 +69176,7 @@ function requireServerInterceptors () {
 	            return;
 	        }
 	        const timeout = (+match[1] * deadlineUnitsToMs[match[2]]) | 0;
-	        const now = new Date();
-	        this.deadline = now.setMilliseconds(now.getMilliseconds() + timeout);
+	        this.deadline = Date.now() + timeout;
 	        this.deadlineTimer = setTimeout(() => {
 	            const status = {
 	                code: constants_1.Status.DEADLINE_EXCEEDED,
@@ -68364,9 +69304,16 @@ function requireServerInterceptors () {
 	            queueEntry.parsedMessage = this.handler.deserialize(decompressedMessage);
 	        }
 	        catch (err) {
+	            let details;
+	            if (environment_1.GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+	                details = `Error deserializing request: ${err.message}`;
+	            }
+	            else {
+	                details = 'Error deserializing request';
+	            }
 	            this.sendStatus({
 	                code: constants_1.Status.INTERNAL,
-	                details: `Error deserializing request: ${err.message}`,
+	                details: details,
 	            });
 	            return;
 	        }
@@ -68456,9 +69403,16 @@ function requireServerInterceptors () {
 	            response = this.serializeMessage(message);
 	        }
 	        catch (e) {
+	            let details;
+	            if (environment_1.GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+	                details = `Error serializing response: ${(0, error_1.getErrorMessage)(e)}`;
+	            }
+	            else {
+	                details = 'Error serializing response';
+	            }
 	            this.sendStatus({
 	                code: constants_1.Status.INTERNAL,
-	                details: `Error serializing response: ${(0, error_1.getErrorMessage)(e)}`,
+	                details: details,
 	                metadata: null,
 	            });
 	            return;
@@ -68480,9 +69434,16 @@ function requireServerInterceptors () {
 	        this.stream.write(response, error => {
 	            var _a;
 	            if (error) {
+	                let details;
+	                if (environment_1.GRPC_NODE_DEBUG_SEND_ERROR_DETAILS) {
+	                    details = `Error writing message: ${(0, error_1.getErrorMessage)(error)}`;
+	                }
+	                else {
+	                    details = 'Internal server error';
+	                }
 	                this.sendStatus({
 	                    code: constants_1.Status.INTERNAL,
-	                    details: `Error writing message: ${(0, error_1.getErrorMessage)(error)}`,
+	                    details: details,
 	                    metadata: null,
 	                });
 	                return;
@@ -68670,7 +69631,7 @@ function requireServer () {
 	Object.defineProperty(server, "__esModule", { value: true });
 	server.Server = void 0;
 	const http2 = require$$0$9;
-	const util = require$$6__default;
+	const util = util__default;
 	const constants_1 = requireConstants$5();
 	const server_call_1 = requireServerCall();
 	const server_credentials_1 = requireServerCredentials();
@@ -69583,13 +70544,13 @@ function requireServer () {
 	                    addMessageSent: () => {
 	                        if (channelzSessionInfo) {
 	                            channelzSessionInfo.messagesSent += 1;
-	                            channelzSessionInfo.lastMessageSentTimestamp = new Date();
+	                            channelzSessionInfo.lastMessageSentTimestamp = Date.now();
 	                        }
 	                    },
 	                    addMessageReceived: () => {
 	                        if (channelzSessionInfo) {
 	                            channelzSessionInfo.messagesReceived += 1;
-	                            channelzSessionInfo.lastMessageReceivedTimestamp = new Date();
+	                            channelzSessionInfo.lastMessageReceivedTimestamp = Date.now();
 	                        }
 	                    },
 	                    onCallEnd: status => {
@@ -70900,7 +71861,7 @@ function requireCertificateProvider () {
 	const fs = fs__default;
 	const logging = requireLogging();
 	const constants_1 = requireConstants$5();
-	const util_1 = require$$6__default;
+	const util_1 = util__default;
 	const TRACER_NAME = 'certificate_provider';
 	function trace(text) {
 	    logging.trace(constants_1.LogVerbosity.DEBUG, TRACER_NAME, text);
@@ -75082,46 +76043,42 @@ const _globalThis = globalThis;
 // this is autogenerated file, see scripts/version-update.js
 const VERSION$2 = '2.11.0';
 
-/*
- * Copyright The OpenTelemetry Authors
- * SPDX-License-Identifier: Apache-2.0
- */
-//----------------------------------------------------------------------------------------------------------
-// DO NOT EDIT, this is an Auto-generated file from scripts/semconv/templates/registry/stable/attributes.ts.j2
-//----------------------------------------------------------------------------------------------------------
+//#region src/stable_attributes.ts
 /**
- * ASP.NET Core exception middleware handling result.
- *
- * @example handled
- * @example unhandled
- */
+* ASP.NET Core exception middleware handling result.
+*
+* @example handled
+* @example unhandled
+*/
 /**
- * The language of the telemetry SDK.
- */
-const ATTR_TELEMETRY_SDK_LANGUAGE = 'telemetry.sdk.language';
+* The language of the telemetry SDK.
+*/
+const ATTR_TELEMETRY_SDK_LANGUAGE = "telemetry.sdk.language";
 /**
- * Enum value "nodejs" for attribute {@link ATTR_TELEMETRY_SDK_LANGUAGE}.
- */
+* Enum value "nodejs" for attribute {@link ATTR_TELEMETRY_SDK_LANGUAGE}.
+*
+* [Node.js](https://opentelemetry.io/docs/languages/js/)
+*/
 const TELEMETRY_SDK_LANGUAGE_VALUE_NODEJS = "nodejs";
 /**
- * The name of the telemetry SDK as defined above.
- *
- * @example opentelemetry
- *
- * @note The OpenTelemetry SDK **MUST** set the `telemetry.sdk.name` attribute to `opentelemetry`.
- * If another SDK, like a fork or a vendor-provided implementation, is used, this SDK **MUST** set the
- * `telemetry.sdk.name` attribute to the fully-qualified class or module name of this SDK's main entry point
- * or another suitable identifier depending on the language.
- * The identifier `opentelemetry` is reserved and **MUST NOT** be used in this case.
- * All custom identifiers **SHOULD** be stable across different versions of an implementation.
- */
-const ATTR_TELEMETRY_SDK_NAME = 'telemetry.sdk.name';
+* The name of the telemetry SDK as defined above.
+*
+* @example opentelemetry
+*
+* @note The OpenTelemetry SDK **MUST** set the `telemetry.sdk.name` attribute to `opentelemetry`.
+* If another SDK, like a fork or a vendor-provided implementation, is used, this SDK **MUST** set the
+* `telemetry.sdk.name` attribute to the fully-qualified class or module name of this SDK's main entry point
+* or another suitable identifier depending on the language.
+* The identifier `opentelemetry` is reserved and **MUST NOT** be used in this case.
+* All custom identifiers **SHOULD** be stable across different versions of an implementation.
+*/
+const ATTR_TELEMETRY_SDK_NAME = "telemetry.sdk.name";
 /**
- * The version string of the telemetry SDK.
- *
- * @example 1.2.3
- */
-const ATTR_TELEMETRY_SDK_VERSION = 'telemetry.sdk.version';
+* The version string of the telemetry SDK.
+*
+* @example 1.2.3
+*/
+const ATTR_TELEMETRY_SDK_VERSION = "telemetry.sdk.version";
 
 /*
  * Copyright The OpenTelemetry Authors
@@ -76830,7 +77787,7 @@ function requireOtlpGrpcConfiguration () {
 	otlpGrpcConfiguration.getOtlpGrpcDefaultConfiguration = otlpGrpcConfiguration.mergeOtlpGrpcConfigurationWithDefaults = otlpGrpcConfiguration.validateAndNormalizeUrl = void 0;
 	const otlp_exporter_base_1 = require$$2$1;
 	const grpc_exporter_transport_1 = requireGrpcExporterTransport();
-	const url_1 = require$$6$2;
+	const url_1 = require$$6$1;
 	const api_1 = require$$5;
 	function validateAndNormalizeUrl(url) {
 	    url = url.trim();
@@ -78975,146 +79932,6 @@ var DataPointType;
  * Copyright The OpenTelemetry Authors
  * SPDX-License-Identifier: Apache-2.0
  */
-const isPromiseLike = (val) => {
-    return (val !== null &&
-        typeof val === 'object' &&
-        typeof val.then === 'function');
-};
-
-/*
- * Copyright The OpenTelemetry Authors
- * SPDX-License-Identifier: Apache-2.0
- */
-class ResourceImpl {
-    _rawAttributes;
-    _asyncAttributesPending = false;
-    _schemaUrl;
-    _memoizedAttributes;
-    static FromAttributeList(attributes, options) {
-        const res = new ResourceImpl({}, options);
-        res._rawAttributes = guardedRawAttributes(attributes);
-        res._asyncAttributesPending =
-            attributes.filter(([_, val]) => isPromiseLike(val)).length > 0;
-        return res;
-    }
-    constructor(
-    /**
-     * A dictionary of attributes with string keys and values that provide
-     * information about the entity as numbers, strings or booleans
-     * TODO: Consider to add check/validation on attributes.
-     */
-    resource, options) {
-        const attributes = resource.attributes ?? {};
-        this._rawAttributes = Object.entries(attributes).map(([k, v]) => {
-            if (isPromiseLike(v)) {
-                // side-effect
-                this._asyncAttributesPending = true;
-            }
-            return [k, v];
-        });
-        this._rawAttributes = guardedRawAttributes(this._rawAttributes);
-        this._schemaUrl = validateSchemaUrl(options?.schemaUrl);
-    }
-    get asyncAttributesPending() {
-        return this._asyncAttributesPending;
-    }
-    async waitForAsyncAttributes() {
-        if (!this.asyncAttributesPending) {
-            return;
-        }
-        for (let i = 0; i < this._rawAttributes.length; i++) {
-            const [k, v] = this._rawAttributes[i];
-            this._rawAttributes[i] = [k, isPromiseLike(v) ? await v : v];
-        }
-        this._asyncAttributesPending = false;
-    }
-    get attributes() {
-        if (this.asyncAttributesPending) {
-            diag.error('Accessing resource attributes before async attributes settled');
-        }
-        if (this._memoizedAttributes) {
-            return this._memoizedAttributes;
-        }
-        const attrs = {};
-        for (const [k, v] of this._rawAttributes) {
-            if (isPromiseLike(v)) {
-                diag.debug(`Unsettled resource attribute ${k} skipped`);
-                continue;
-            }
-            if (v != null) {
-                attrs[k] ??= v;
-            }
-        }
-        // only memoize output if all attributes are settled
-        if (!this._asyncAttributesPending) {
-            this._memoizedAttributes = attrs;
-        }
-        return attrs;
-    }
-    getRawAttributes() {
-        return this._rawAttributes;
-    }
-    get schemaUrl() {
-        return this._schemaUrl;
-    }
-    merge(resource) {
-        if (resource == null)
-            return this;
-        // Order is important
-        // Spec states incoming attributes override existing attributes
-        const mergedSchemaUrl = mergeSchemaUrl(this, resource);
-        const mergedOptions = mergedSchemaUrl
-            ? { schemaUrl: mergedSchemaUrl }
-            : undefined;
-        return ResourceImpl.FromAttributeList([...resource.getRawAttributes(), ...this.getRawAttributes()], mergedOptions);
-    }
-}
-function resourceFromAttributes(attributes, options) {
-    return ResourceImpl.FromAttributeList(Object.entries(attributes), options);
-}
-function guardedRawAttributes(attributes) {
-    return attributes.map(([k, v]) => {
-        if (isPromiseLike(v)) {
-            return [
-                k,
-                v.catch(err => {
-                    diag.debug('promise rejection for resource attribute: %s - %s', k, err);
-                    return undefined;
-                }),
-            ];
-        }
-        return [k, v];
-    });
-}
-function validateSchemaUrl(schemaUrl) {
-    if (typeof schemaUrl === 'string' || schemaUrl === undefined) {
-        return schemaUrl;
-    }
-    diag.warn('Schema URL must be string or undefined, got %s. Schema URL will be ignored.', schemaUrl);
-    return undefined;
-}
-function mergeSchemaUrl(old, updating) {
-    const oldSchemaUrl = old?.schemaUrl;
-    const updatingSchemaUrl = updating?.schemaUrl;
-    const isOldEmpty = oldSchemaUrl === undefined || oldSchemaUrl === '';
-    const isUpdatingEmpty = updatingSchemaUrl === undefined || updatingSchemaUrl === '';
-    if (isOldEmpty) {
-        return updatingSchemaUrl;
-    }
-    if (isUpdatingEmpty) {
-        return oldSchemaUrl;
-    }
-    if (oldSchemaUrl === updatingSchemaUrl) {
-        return oldSchemaUrl;
-    }
-    diag.warn('Schema URL merge conflict: old resource has "%s", updating resource has "%s". Resulting resource will have undefined Schema URL.', oldSchemaUrl, updatingSchemaUrl);
-    return undefined;
-}
-
-/*
- * Copyright The OpenTelemetry Authors
- * SPDX-License-Identifier: Apache-2.0
- */
 /**
  * Serialize a NumberDataPoint directly from SDK DataPoint<number>
  *
@@ -80611,6 +81428,146 @@ function requireSrc () {
 
 var srcExports = /*@__PURE__*/ requireSrc();
 
+/*
+ * Copyright The OpenTelemetry Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+const isPromiseLike = (val) => {
+    return (val !== null &&
+        typeof val === 'object' &&
+        typeof val.then === 'function');
+};
+
+/*
+ * Copyright The OpenTelemetry Authors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+class ResourceImpl {
+    _rawAttributes;
+    _asyncAttributesPending = false;
+    _schemaUrl;
+    _memoizedAttributes;
+    static FromAttributeList(attributes, options) {
+        const res = new ResourceImpl({}, options);
+        res._rawAttributes = guardedRawAttributes(attributes);
+        res._asyncAttributesPending =
+            attributes.filter(([_, val]) => isPromiseLike(val)).length > 0;
+        return res;
+    }
+    constructor(
+    /**
+     * A dictionary of attributes with string keys and values that provide
+     * information about the entity as numbers, strings or booleans
+     * TODO: Consider to add check/validation on attributes.
+     */
+    resource, options) {
+        const attributes = resource.attributes ?? {};
+        this._rawAttributes = Object.entries(attributes).map(([k, v]) => {
+            if (isPromiseLike(v)) {
+                // side-effect
+                this._asyncAttributesPending = true;
+            }
+            return [k, v];
+        });
+        this._rawAttributes = guardedRawAttributes(this._rawAttributes);
+        this._schemaUrl = validateSchemaUrl(options?.schemaUrl);
+    }
+    get asyncAttributesPending() {
+        return this._asyncAttributesPending;
+    }
+    async waitForAsyncAttributes() {
+        if (!this.asyncAttributesPending) {
+            return;
+        }
+        for (let i = 0; i < this._rawAttributes.length; i++) {
+            const [k, v] = this._rawAttributes[i];
+            this._rawAttributes[i] = [k, isPromiseLike(v) ? await v : v];
+        }
+        this._asyncAttributesPending = false;
+    }
+    get attributes() {
+        if (this.asyncAttributesPending) {
+            diag.error('Accessing resource attributes before async attributes settled');
+        }
+        if (this._memoizedAttributes) {
+            return this._memoizedAttributes;
+        }
+        const attrs = {};
+        for (const [k, v] of this._rawAttributes) {
+            if (isPromiseLike(v)) {
+                diag.debug(`Unsettled resource attribute ${k} skipped`);
+                continue;
+            }
+            if (v != null) {
+                attrs[k] ??= v;
+            }
+        }
+        // only memoize output if all attributes are settled
+        if (!this._asyncAttributesPending) {
+            this._memoizedAttributes = attrs;
+        }
+        return attrs;
+    }
+    getRawAttributes() {
+        return this._rawAttributes;
+    }
+    get schemaUrl() {
+        return this._schemaUrl;
+    }
+    merge(resource) {
+        if (resource == null)
+            return this;
+        // Order is important
+        // Spec states incoming attributes override existing attributes
+        const mergedSchemaUrl = mergeSchemaUrl(this, resource);
+        const mergedOptions = mergedSchemaUrl
+            ? { schemaUrl: mergedSchemaUrl }
+            : undefined;
+        return ResourceImpl.FromAttributeList([...resource.getRawAttributes(), ...this.getRawAttributes()], mergedOptions);
+    }
+}
+function resourceFromAttributes(attributes, options) {
+    return ResourceImpl.FromAttributeList(Object.entries(attributes), options);
+}
+function guardedRawAttributes(attributes) {
+    return attributes.map(([k, v]) => {
+        if (isPromiseLike(v)) {
+            return [
+                k,
+                v.catch(err => {
+                    diag.debug('promise rejection for resource attribute: %s - %s', k, err);
+                    return undefined;
+                }),
+            ];
+        }
+        return [k, v];
+    });
+}
+function validateSchemaUrl(schemaUrl) {
+    if (typeof schemaUrl === 'string' || schemaUrl === undefined) {
+        return schemaUrl;
+    }
+    diag.warn('Schema URL must be string or undefined, got %s. Schema URL will be ignored.', schemaUrl);
+    return undefined;
+}
+function mergeSchemaUrl(old, updating) {
+    const oldSchemaUrl = old?.schemaUrl;
+    const updatingSchemaUrl = updating?.schemaUrl;
+    const isOldEmpty = oldSchemaUrl === undefined || oldSchemaUrl === '';
+    const isUpdatingEmpty = updatingSchemaUrl === undefined || updatingSchemaUrl === '';
+    if (isOldEmpty) {
+        return updatingSchemaUrl;
+    }
+    if (isUpdatingEmpty) {
+        return oldSchemaUrl;
+    }
+    if (oldSchemaUrl === updatingSchemaUrl) {
+        return oldSchemaUrl;
+    }
+    diag.warn('Schema URL merge conflict: old resource has "%s", updating resource has "%s". Resulting resource will have undefined Schema URL.', oldSchemaUrl, updatingSchemaUrl);
+    return undefined;
+}
+
 function parseHeaders(raw) {
   const headers = {};
   for (const pair of raw.split(",")) {
@@ -81614,7 +82571,7 @@ function requireTunnel$1 () {
 	var http = http__default;
 	var https = https__default;
 	var events = events__default;
-	var util = require$$6__default;
+	var util = util__default;
 
 
 	tunnel$1.httpOverHttp = httpOverHttp;
@@ -84189,6 +85146,7 @@ function requireDispatcherBase () {
 	if (hasRequiredDispatcherBase) return dispatcherBase;
 	hasRequiredDispatcherBase = 1;
 
+	const buffer = require$$0$2;
 	const Dispatcher = requireDispatcher();
 	const {
 	  ClientDestroyedError,
@@ -84201,6 +85159,7 @@ function requireDispatcherBase () {
 	const kOnClosed = Symbol('onClosed');
 	const kInterceptedDispatch = Symbol('Intercepted Dispatch');
 	const kWebSocketOptions = Symbol('webSocketOptions');
+	const kEventSourceOptions = Symbol('eventSourceOptions');
 
 	class DispatcherBase extends Dispatcher {
 	  constructor (opts) {
@@ -84211,12 +85170,19 @@ function requireDispatcherBase () {
 	    this[kClosed] = false;
 	    this[kOnClosed] = [];
 	    this[kWebSocketOptions] = opts?.webSocket ?? {};
+	    this[kEventSourceOptions] = opts?.eventSource ?? {};
 	  }
 
 	  get webSocketOptions () {
 	    return {
 	      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
 	      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+	    }
+	  }
+
+	  get eventSourceOptions () {
+	    return {
+	      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
 	    }
 	  }
 
@@ -90413,9 +91379,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -90837,8 +91825,6 @@ function requireClientH1 () {
 	  socket[kParser] = new Parser(client, socket, llhttpInstance);
 
 	  addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    const parser = this[kParser];
 
 	    // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -91769,8 +92755,6 @@ function requireClientH2 () {
 	  socket[kHTTP2Session] = session;
 
 	  util.addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    this[kError] = err;
 
 	    this[kClient][kOnError](err);
@@ -91844,8 +92828,6 @@ function requireClientH2 () {
 	}
 
 	function onHttp2SessionError (err) {
-	  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	  this[kSocket][kError] = err;
 	  this[kClient][kOnError](err);
 	}
@@ -92553,8 +93535,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -92793,9 +93784,10 @@ function requireClient () {
 	    // h2
 	    maxConcurrentStreams,
 	    allowH2,
-	    webSocket
+	    webSocket,
+	    eventSource
 	  } = {}) {
-	    super({ webSocket });
+	    super({ webSocket, eventSource });
 
 	    if (keepAlive !== undefined) {
 	      throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -94040,7 +95032,7 @@ function requireAgent () {
 	}
 
 	class Agent extends DispatcherBase {
-	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
 	    if (typeof factory !== 'function') {
 	      throw new InvalidArgumentError('factory must be a function.')
 	    }
@@ -94059,11 +95051,15 @@ function requireAgent () {
 	      connect = { ...connect };
 	    }
 
+	    if (tls && typeof tls !== 'function') {
+	      tls = { ...tls };
+	    }
+
 	    this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
 	      ? options.interceptors.Agent
 	      : [createRedirectInterceptor({ maxRedirections })];
 
-	    this[kOptions] = { ...util.deepClone(options), connect };
+	    this[kOptions] = { ...util.deepClone(options), connect, tls };
 	    this[kOptions].interceptors = options.interceptors
 	      ? { ...options.interceptors }
 	      : undefined;
@@ -94268,7 +95264,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -94466,18 +95465,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -95932,6 +96949,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -96010,12 +97030,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -96059,7 +97083,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -97663,6 +98687,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -97671,16 +98698,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -102606,8 +103644,10 @@ function requireFetch () {
 	  // 19. Run these steps in parallel:
 
 	  //    1. Run these steps, but abort when fetchParams is canceled:
-	  fetchParams.controller.onAborted = onAborted;
-	  fetchParams.controller.on('terminated', onAborted);
+	  if (!fetchParams.controller.resume) {
+	    fetchParams.controller.on('terminated', onAborted);
+	  }
+
 	  fetchParams.controller.resume = async () => {
 	    // 1. While true
 	    while (true) {
@@ -102776,8 +103816,6 @@ function requireFetch () {
 	          }
 	          location = headersList.get('location', true);
 
-	          this.body = new Readable({ read: resume });
-
 	          const decoders = [];
 
 	          const willFollow = location && request.redirect === 'follow' &&
@@ -102795,7 +103833,7 @@ function requireFetch () {
 	            // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
 	            const maxContentEncodings = 5;
 	            if (codings.length > maxContentEncodings) {
-	              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
+	              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
 	              return true
 	            }
 
@@ -102827,6 +103865,8 @@ function requireFetch () {
 	              }
 	            }
 	          }
+
+	          this.body = new Readable({ read: resume });
 
 	          const onError = this.onError.bind(this);
 
@@ -102872,10 +103912,6 @@ function requireFetch () {
 	        onComplete () {
 	          if (this.abort) {
 	            fetchParams.controller.off('terminated', this.abort);
-	          }
-
-	          if (fetchParams.controller.onAborted) {
-	            fetchParams.controller.off('terminated', fetchParams.controller.onAborted);
 	          }
 
 	          fetchParams.controller.ended = true;
@@ -106505,7 +107541,7 @@ function requireUtil$1 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = require$$0$2;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -106705,11 +107741,26 @@ function requireUtil$1 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -106945,7 +107996,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest();
@@ -107044,7 +108095,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -107675,6 +108729,20 @@ function requireReceiver () {
 	        if (isControlFrame(this.#info.opcode)) {
 	          this.#loop = this.parseControlFrame(body);
 	          this.#state = parserStates.INFO;
+
+	          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+	          // stop parsing and resume on drain so a PING flood cannot grow the
+	          // outbound queue without bound.
+	          const socket = this.ws[kResponse].socket;
+	          if (this.#loop && socket.writableNeedDrain) {
+	            this.#loop = false;
+	            socket.once('drain', () => {
+	              if (this.destroyed) return
+	              this.#loop = true;
+	              this.run(callback);
+	            });
+	            return
+	          }
 	        } else {
 	          if (!this.#info.compressed) {
 	            if (!this.writeFragments(body)) {
@@ -108706,6 +109774,7 @@ var hasRequiredEventsourceStream;
 function requireEventsourceStream () {
 	if (hasRequiredEventsourceStream) return eventsourceStream;
 	hasRequiredEventsourceStream = 1;
+	const buffer = require$$0$2;
 	const { Transform } = require$$0$4;
 	const { isASCIINumber, isValidLastEventId } = requireUtil();
 
@@ -108730,10 +109799,18 @@ function requireEventsourceStream () {
 	 */
 	const SPACE = 0x20;
 
+	const defaultMaxEventSize = buffer.kStringMaxLength;
+
 	const DATA = Buffer.from('data');
 	const EVENT = Buffer.from('event');
 	const ID = Buffer.from('id');
 	const RETRY = Buffer.from('retry');
+
+	// Each data field creates a string node, and each unconsumed input chunk keeps
+	// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+	const minParserItems = 1024;
+	const maxParserItems = 131072;
+	const bytesPerParserItem = 128;
 
 	function isASCIINumberBytes (buffer, start) {
 	  if (start >= buffer.length) {
@@ -108771,6 +109848,12 @@ function requireEventsourceStream () {
 	  }
 
 	  return true
+	}
+
+	function createMaxEventSizeExceededError () {
+	  const error = new Error('EventSource message size exceeded');
+	  error.aborted = false;
+	  return error
 	}
 
 	/**
@@ -108821,6 +109904,13 @@ function requireEventsourceStream () {
 	  pos = 0
 	  lineChunkIndex = 0
 	  linePos = 0
+	  lineLength = 0
+	  eventSize = 0
+	  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+	  dataLineCount = 0
+	  maxEventSize
+	  maxDataLines
+	  maxBufferedChunks
 
 	  event = {
 	    data: undefined,
@@ -108831,6 +109921,7 @@ function requireEventsourceStream () {
 
 	  /**
 	   * @param {object} options
+	   * @param {number} [options.maxEventSize]
 	   * @param {eventSourceSettings} options.eventSourceSettings
 	   * @param {Function} [options.push]
 	   */
@@ -108842,6 +109933,12 @@ function requireEventsourceStream () {
 	    super(options);
 
 	    this.state = options.eventSourceSettings || {};
+	    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize;
+	    const parserItemLimit = this.maxEventSize > 0
+	      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+	      : 0;
+	    this.maxDataLines = parserItemLimit;
+	    this.maxBufferedChunks = parserItemLimit;
 	    if (options.push) {
 	      this.push = options.push;
 	    }
@@ -108859,6 +109956,14 @@ function requireEventsourceStream () {
 	      return
 	    }
 
+	    // A leading line ending can immediately release the currently buffered
+	    // line, even when it uses the final allowed chunk slot.
+	    if (this.maxEventSize > 0 &&
+	        this.chunks.length >= this.maxBufferedChunks &&
+	        chunk[0] !== LF && chunk[0] !== CR) {
+	      callback(createMaxEventSizeExceededError());
+	      return
+	    }
 	    this.chunks.push(chunk);
 
 	    // Strip leading byte-order-mark if we opened the stream and started
@@ -108937,7 +110042,12 @@ function requireEventsourceStream () {
 
 	        // In any case, we can process the line as we reached an
 	        // end-of-line character
-	        this.parseLine(this.readLine(), this.event);
+	        try {
+	          this.parseLine(this.readLine(), this.event);
+	        } catch (error) {
+	          callback(error);
+	          return
+	        }
 	        this.consumeCurrentByte();
 	        // A line was processed and this could be the end of the event. We need
 	        // to check if the next line is empty to determine if the event is
@@ -108946,15 +110056,28 @@ function requireEventsourceStream () {
 	        continue
 	      }
 
+	      // readLine() is only called after CR or LF. Reject an unfinished line
+	      // before it can retain an unbounded number of decoded chunks. The seven
+	      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+	      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+	        callback(createMaxEventSizeExceededError());
+	        return
+	      }
 	      this.advanceCursor();
 	    }
 
 	    callback();
 	  }
 
+	  _destroy (error, callback) {
+	    this.chunks.length = 0;
+	    this.clearEvent();
+	    super._destroy(error, callback);
+	  }
+
 	  /**
 	   * @param {Buffer} line
-	   * @param {EventStreamEvent} event
+	   * @param {EventSourceStreamEvent} event
 	   */
 	  parseLine (line, event) {
 	    // If the line is empty (a blank line)
@@ -108988,6 +110111,13 @@ function requireEventsourceStream () {
 	    }
 
 	    if (isFieldName(line, fieldLength, DATA)) {
+	      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+	        throw createMaxEventSizeExceededError()
+	      }
+	      const valueBytes = line.length - valueStart;
+	      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes;
+	      this.setEventFieldSize('data', dataSize);
+
 	      const value = line.toString('utf8', valueStart);
 
 	      if (event.data === undefined) {
@@ -108995,11 +110125,13 @@ function requireEventsourceStream () {
 	      } else {
 	        event.data += `\n${value}`;
 	      }
+	      this.dataLineCount++;
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, RETRY)) {
 	      if (isASCIINumberBytes(line, valueStart)) {
+	        this.setEventFieldSize('retry', line.length - valueStart);
 	        event.retry = line.toString('utf8', valueStart);
 	      }
 	      return
@@ -109007,18 +110139,27 @@ function requireEventsourceStream () {
 
 	    if (isFieldName(line, fieldLength, ID)) {
 	      if (isValidLastEventIdBytes(line, valueStart)) {
+	        this.setEventFieldSize('id', line.length - valueStart);
 	        event.id = line.toString('utf8', valueStart);
 	      }
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, EVENT)) {
-	      const value = line.toString('utf8', valueStart);
-
-	      if (value.length > 0) {
-	        event.event = value;
+	      if (valueStart < line.length) {
+	        this.setEventFieldSize('event', line.length - valueStart);
+	        event.event = line.toString('utf8', valueStart);
 	      }
 	    }
+	  }
+
+	  setEventFieldSize (field, size) {
+	    const eventSize = this.eventSize - this.eventFieldSizes[field] + size;
+	    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+	      throw createMaxEventSizeExceededError()
+	    }
+	    this.eventSize = eventSize;
+	    this.eventFieldSizes[field] = size;
 	  }
 
 	  /**
@@ -109051,6 +110192,12 @@ function requireEventsourceStream () {
 	    this.event.event = undefined;
 	    this.event.id = undefined;
 	    this.event.retry = undefined;
+	    this.eventSize = 0;
+	    this.dataLineCount = 0;
+	    this.eventFieldSizes.data = 0;
+	    this.eventFieldSizes.event = 0;
+	    this.eventFieldSizes.id = 0;
+	    this.eventFieldSizes.retry = 0;
 	  }
 
 	  hasPendingEvent () {
@@ -109086,14 +110233,16 @@ function requireEventsourceStream () {
 	  syncLineStartToCursor () {
 	    this.lineChunkIndex = this.chunkIndex;
 	    this.linePos = this.pos;
+	    this.lineLength = 0;
 	    this.dropConsumedChunks();
 	  }
 
 	  dropConsumedChunks () {
-	    while (this.lineChunkIndex > 0) {
-	      this.chunks.shift();
-	      this.lineChunkIndex--;
-	      this.chunkIndex--;
+	    if (this.lineChunkIndex > 0) {
+	      const consumed = this.lineChunkIndex;
+	      this.chunks.splice(0, consumed);
+	      this.lineChunkIndex = 0;
+	      this.chunkIndex -= consumed;
 	    }
 
 	    if (this.chunkIndex === this.chunks.length) {
@@ -109219,6 +110368,7 @@ function requireEventsource () {
 	const { delay } = requireUtil();
 	const { kEnumerableProperty } = requireUtil$7();
 	const { environmentSettingsObject } = requireUtil$6();
+	const { getGlobalDispatcher } = requireGlobal();
 
 	let experimentalWarned = false;
 
@@ -109500,6 +110650,7 @@ function requireEventsource () {
 
 	      const eventSourceStream = new EventSourceStream({
 	        eventSourceSettings: this.#state,
+	        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
 	        push: (event) => {
 	          this.dispatchEvent(createFastMessageEvent(
 	            event.type,
@@ -109678,7 +110829,8 @@ function requireEventsource () {
 	  },
 	  {
 	    key: 'dispatcher', // undici only
-	    converter: webidl.converters.any
+	    converter: webidl.converters.any,
+	    defaultValue: () => getGlobalDispatcher()
 	  }
 	]);
 
