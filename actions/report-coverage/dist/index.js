@@ -18,9 +18,9 @@ import require$$0$3 from 'util';
 import require$$0$6 from 'node:assert';
 import require$$0$8 from 'node:net';
 import http$1 from 'node:http';
-import require$$0$7, { Transform, Readable as Readable$1 } from 'node:stream';
+import require$$0$7, { Transform, finished, Readable as Readable$1 } from 'node:stream';
 import require$$0$4 from 'node:buffer';
-import require$$0$9, { inspect as inspect$1 } from 'node:util';
+import require$$0$9, { inspect as inspect$1, types as types$1 } from 'node:util';
 import require$$7 from 'node:querystring';
 import require$$0$5 from 'node:events';
 import require$$0$a from 'node:diagnostics_channel';
@@ -2917,6 +2917,7 @@ function requireDispatcherBase () {
 	if (hasRequiredDispatcherBase) return dispatcherBase;
 	hasRequiredDispatcherBase = 1;
 
+	const buffer = require$$0$4;
 	const Dispatcher = requireDispatcher();
 	const {
 	  ClientDestroyedError,
@@ -2929,6 +2930,7 @@ function requireDispatcherBase () {
 	const kOnClosed = Symbol('onClosed');
 	const kInterceptedDispatch = Symbol('Intercepted Dispatch');
 	const kWebSocketOptions = Symbol('webSocketOptions');
+	const kEventSourceOptions = Symbol('eventSourceOptions');
 
 	class DispatcherBase extends Dispatcher {
 	  constructor (opts) {
@@ -2939,12 +2941,19 @@ function requireDispatcherBase () {
 	    this[kClosed] = false;
 	    this[kOnClosed] = [];
 	    this[kWebSocketOptions] = opts?.webSocket ?? {};
+	    this[kEventSourceOptions] = opts?.eventSource ?? {};
 	  }
 
 	  get webSocketOptions () {
 	    return {
 	      maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
 	      maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+	    }
+	  }
+
+	  get eventSourceOptions () {
+	    return {
+	      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
 	    }
 	  }
 
@@ -9141,9 +9150,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -9565,8 +9596,6 @@ function requireClientH1 () {
 	  socket[kParser] = new Parser(client, socket, llhttpInstance);
 
 	  addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    const parser = this[kParser];
 
 	    // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -10497,8 +10526,6 @@ function requireClientH2 () {
 	  socket[kHTTP2Session] = session;
 
 	  util.addListener(socket, 'error', function (err) {
-	    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	    this[kError] = err;
 
 	    this[kClient][kOnError](err);
@@ -10572,8 +10599,6 @@ function requireClientH2 () {
 	}
 
 	function onHttp2SessionError (err) {
-	  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID');
-
 	  this[kSocket][kError] = err;
 	  this[kClient][kOnError](err);
 	}
@@ -11281,8 +11306,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -11521,9 +11555,10 @@ function requireClient () {
 	    // h2
 	    maxConcurrentStreams,
 	    allowH2,
-	    webSocket
+	    webSocket,
+	    eventSource
 	  } = {}) {
-	    super({ webSocket });
+	    super({ webSocket, eventSource });
 
 	    if (keepAlive !== undefined) {
 	      throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -12768,7 +12803,7 @@ function requireAgent () {
 	}
 
 	class Agent extends DispatcherBase {
-	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+	  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
 	    if (typeof factory !== 'function') {
 	      throw new InvalidArgumentError('factory must be a function.')
 	    }
@@ -12787,11 +12822,15 @@ function requireAgent () {
 	      connect = { ...connect };
 	    }
 
+	    if (tls && typeof tls !== 'function') {
+	      tls = { ...tls };
+	    }
+
 	    this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
 	      ? options.interceptors.Agent
 	      : [createRedirectInterceptor({ maxRedirections })];
 
-	    this[kOptions] = { ...util.deepClone(options), connect };
+	    this[kOptions] = { ...util.deepClone(options), connect, tls };
 	    this[kOptions].interceptors = options.interceptors
 	      ? { ...options.interceptors }
 	      : undefined;
@@ -12996,7 +13035,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13194,18 +13236,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -14660,6 +14720,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14738,12 +14801,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14787,7 +14854,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16391,6 +16458,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors$2();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16399,16 +16469,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -21334,8 +21415,10 @@ function requireFetch () {
 	  // 19. Run these steps in parallel:
 
 	  //    1. Run these steps, but abort when fetchParams is canceled:
-	  fetchParams.controller.onAborted = onAborted;
-	  fetchParams.controller.on('terminated', onAborted);
+	  if (!fetchParams.controller.resume) {
+	    fetchParams.controller.on('terminated', onAborted);
+	  }
+
 	  fetchParams.controller.resume = async () => {
 	    // 1. While true
 	    while (true) {
@@ -21504,8 +21587,6 @@ function requireFetch () {
 	          }
 	          location = headersList.get('location', true);
 
-	          this.body = new Readable({ read: resume });
-
 	          const decoders = [];
 
 	          const willFollow = location && request.redirect === 'follow' &&
@@ -21523,7 +21604,7 @@ function requireFetch () {
 	            // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
 	            const maxContentEncodings = 5;
 	            if (codings.length > maxContentEncodings) {
-	              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
+	              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`));
 	              return true
 	            }
 
@@ -21555,6 +21636,8 @@ function requireFetch () {
 	              }
 	            }
 	          }
+
+	          this.body = new Readable({ read: resume });
 
 	          const onError = this.onError.bind(this);
 
@@ -21600,10 +21683,6 @@ function requireFetch () {
 	        onComplete () {
 	          if (this.abort) {
 	            fetchParams.controller.off('terminated', this.abort);
-	          }
-
-	          if (fetchParams.controller.onAborted) {
-	            fetchParams.controller.off('terminated', fetchParams.controller.onAborted);
 	          }
 
 	          fetchParams.controller.ended = true;
@@ -25233,7 +25312,7 @@ function requireUtil$5 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants$2();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = require$$0$4;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25433,11 +25512,26 @@ function requireUtil$5 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25673,7 +25767,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$5();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$5();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest();
@@ -25772,7 +25866,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -26403,6 +26500,20 @@ function requireReceiver () {
 	        if (isControlFrame(this.#info.opcode)) {
 	          this.#loop = this.parseControlFrame(body);
 	          this.#state = parserStates.INFO;
+
+	          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+	          // stop parsing and resume on drain so a PING flood cannot grow the
+	          // outbound queue without bound.
+	          const socket = this.ws[kResponse].socket;
+	          if (this.#loop && socket.writableNeedDrain) {
+	            this.#loop = false;
+	            socket.once('drain', () => {
+	              if (this.destroyed) return
+	              this.#loop = true;
+	              this.run(callback);
+	            });
+	            return
+	          }
 	        } else {
 	          if (!this.#info.compressed) {
 	            if (!this.writeFragments(body)) {
@@ -27434,6 +27545,7 @@ var hasRequiredEventsourceStream;
 function requireEventsourceStream () {
 	if (hasRequiredEventsourceStream) return eventsourceStream;
 	hasRequiredEventsourceStream = 1;
+	const buffer = require$$0$4;
 	const { Transform } = require$$0$7;
 	const { isASCIINumber, isValidLastEventId } = requireUtil$4();
 
@@ -27458,10 +27570,18 @@ function requireEventsourceStream () {
 	 */
 	const SPACE = 0x20;
 
+	const defaultMaxEventSize = buffer.kStringMaxLength;
+
 	const DATA = Buffer.from('data');
 	const EVENT = Buffer.from('event');
 	const ID = Buffer.from('id');
 	const RETRY = Buffer.from('retry');
+
+	// Each data field creates a string node, and each unconsumed input chunk keeps
+	// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+	const minParserItems = 1024;
+	const maxParserItems = 131072;
+	const bytesPerParserItem = 128;
 
 	function isASCIINumberBytes (buffer, start) {
 	  if (start >= buffer.length) {
@@ -27499,6 +27619,12 @@ function requireEventsourceStream () {
 	  }
 
 	  return true
+	}
+
+	function createMaxEventSizeExceededError () {
+	  const error = new Error('EventSource message size exceeded');
+	  error.aborted = false;
+	  return error
 	}
 
 	/**
@@ -27549,6 +27675,13 @@ function requireEventsourceStream () {
 	  pos = 0
 	  lineChunkIndex = 0
 	  linePos = 0
+	  lineLength = 0
+	  eventSize = 0
+	  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+	  dataLineCount = 0
+	  maxEventSize
+	  maxDataLines
+	  maxBufferedChunks
 
 	  event = {
 	    data: undefined,
@@ -27559,6 +27692,7 @@ function requireEventsourceStream () {
 
 	  /**
 	   * @param {object} options
+	   * @param {number} [options.maxEventSize]
 	   * @param {eventSourceSettings} options.eventSourceSettings
 	   * @param {Function} [options.push]
 	   */
@@ -27570,6 +27704,12 @@ function requireEventsourceStream () {
 	    super(options);
 
 	    this.state = options.eventSourceSettings || {};
+	    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize;
+	    const parserItemLimit = this.maxEventSize > 0
+	      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+	      : 0;
+	    this.maxDataLines = parserItemLimit;
+	    this.maxBufferedChunks = parserItemLimit;
 	    if (options.push) {
 	      this.push = options.push;
 	    }
@@ -27587,6 +27727,14 @@ function requireEventsourceStream () {
 	      return
 	    }
 
+	    // A leading line ending can immediately release the currently buffered
+	    // line, even when it uses the final allowed chunk slot.
+	    if (this.maxEventSize > 0 &&
+	        this.chunks.length >= this.maxBufferedChunks &&
+	        chunk[0] !== LF && chunk[0] !== CR) {
+	      callback(createMaxEventSizeExceededError());
+	      return
+	    }
 	    this.chunks.push(chunk);
 
 	    // Strip leading byte-order-mark if we opened the stream and started
@@ -27665,7 +27813,12 @@ function requireEventsourceStream () {
 
 	        // In any case, we can process the line as we reached an
 	        // end-of-line character
-	        this.parseLine(this.readLine(), this.event);
+	        try {
+	          this.parseLine(this.readLine(), this.event);
+	        } catch (error) {
+	          callback(error);
+	          return
+	        }
 	        this.consumeCurrentByte();
 	        // A line was processed and this could be the end of the event. We need
 	        // to check if the next line is empty to determine if the event is
@@ -27674,15 +27827,28 @@ function requireEventsourceStream () {
 	        continue
 	      }
 
+	      // readLine() is only called after CR or LF. Reject an unfinished line
+	      // before it can retain an unbounded number of decoded chunks. The seven
+	      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+	      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+	        callback(createMaxEventSizeExceededError());
+	        return
+	      }
 	      this.advanceCursor();
 	    }
 
 	    callback();
 	  }
 
+	  _destroy (error, callback) {
+	    this.chunks.length = 0;
+	    this.clearEvent();
+	    super._destroy(error, callback);
+	  }
+
 	  /**
 	   * @param {Buffer} line
-	   * @param {EventStreamEvent} event
+	   * @param {EventSourceStreamEvent} event
 	   */
 	  parseLine (line, event) {
 	    // If the line is empty (a blank line)
@@ -27716,6 +27882,13 @@ function requireEventsourceStream () {
 	    }
 
 	    if (isFieldName(line, fieldLength, DATA)) {
+	      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+	        throw createMaxEventSizeExceededError()
+	      }
+	      const valueBytes = line.length - valueStart;
+	      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes;
+	      this.setEventFieldSize('data', dataSize);
+
 	      const value = line.toString('utf8', valueStart);
 
 	      if (event.data === undefined) {
@@ -27723,11 +27896,13 @@ function requireEventsourceStream () {
 	      } else {
 	        event.data += `\n${value}`;
 	      }
+	      this.dataLineCount++;
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, RETRY)) {
 	      if (isASCIINumberBytes(line, valueStart)) {
+	        this.setEventFieldSize('retry', line.length - valueStart);
 	        event.retry = line.toString('utf8', valueStart);
 	      }
 	      return
@@ -27735,18 +27910,27 @@ function requireEventsourceStream () {
 
 	    if (isFieldName(line, fieldLength, ID)) {
 	      if (isValidLastEventIdBytes(line, valueStart)) {
+	        this.setEventFieldSize('id', line.length - valueStart);
 	        event.id = line.toString('utf8', valueStart);
 	      }
 	      return
 	    }
 
 	    if (isFieldName(line, fieldLength, EVENT)) {
-	      const value = line.toString('utf8', valueStart);
-
-	      if (value.length > 0) {
-	        event.event = value;
+	      if (valueStart < line.length) {
+	        this.setEventFieldSize('event', line.length - valueStart);
+	        event.event = line.toString('utf8', valueStart);
 	      }
 	    }
+	  }
+
+	  setEventFieldSize (field, size) {
+	    const eventSize = this.eventSize - this.eventFieldSizes[field] + size;
+	    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+	      throw createMaxEventSizeExceededError()
+	    }
+	    this.eventSize = eventSize;
+	    this.eventFieldSizes[field] = size;
 	  }
 
 	  /**
@@ -27779,6 +27963,12 @@ function requireEventsourceStream () {
 	    this.event.event = undefined;
 	    this.event.id = undefined;
 	    this.event.retry = undefined;
+	    this.eventSize = 0;
+	    this.dataLineCount = 0;
+	    this.eventFieldSizes.data = 0;
+	    this.eventFieldSizes.event = 0;
+	    this.eventFieldSizes.id = 0;
+	    this.eventFieldSizes.retry = 0;
 	  }
 
 	  hasPendingEvent () {
@@ -27814,14 +28004,16 @@ function requireEventsourceStream () {
 	  syncLineStartToCursor () {
 	    this.lineChunkIndex = this.chunkIndex;
 	    this.linePos = this.pos;
+	    this.lineLength = 0;
 	    this.dropConsumedChunks();
 	  }
 
 	  dropConsumedChunks () {
-	    while (this.lineChunkIndex > 0) {
-	      this.chunks.shift();
-	      this.lineChunkIndex--;
-	      this.chunkIndex--;
+	    if (this.lineChunkIndex > 0) {
+	      const consumed = this.lineChunkIndex;
+	      this.chunks.splice(0, consumed);
+	      this.lineChunkIndex = 0;
+	      this.chunkIndex -= consumed;
 	    }
 
 	    if (this.chunkIndex === this.chunks.length) {
@@ -27947,6 +28139,7 @@ function requireEventsource () {
 	const { delay } = requireUtil$4();
 	const { kEnumerableProperty } = requireUtil$b();
 	const { environmentSettingsObject } = requireUtil$a();
+	const { getGlobalDispatcher } = requireGlobal();
 
 	let experimentalWarned = false;
 
@@ -28228,6 +28421,7 @@ function requireEventsource () {
 
 	      const eventSourceStream = new EventSourceStream({
 	        eventSourceSettings: this.#state,
+	        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
 	        push: (event) => {
 	          this.dispatchEvent(createFastMessageEvent(
 	            event.type,
@@ -28406,7 +28600,8 @@ function requireEventsource () {
 	  },
 	  {
 	    key: 'dispatcher', // undici only
-	    converter: webidl.converters.any
+	    converter: webidl.converters.any,
+	    defaultValue: () => getGlobalDispatcher()
 	  }
 	]);
 
@@ -30843,7 +31038,9 @@ function expand$1(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -31192,10 +31389,39 @@ const isUnstringifiable = (val) =>
  * @returns {boolean} True if the value is a RawJSON instance.
  */
 const isRawJSON = (val) =>
-  val !== null &&
-  typeof val === "object" &&
-  val.constructor &&
-  val.constructor.name === "RawJSON";
+  typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+
+/**
+ * Decodes custom-format BigInt strings and unescapes noise strings.
+ *
+ * @param {any} value Candidate value to decode.
+ * @returns {any} Converted BigInt, unescaped noise string, or original value.
+ */
+const decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+
+  if (noiseValue.test(value)) return value.slice(0, -1);
+
+  return value;
+};
+
+/**
+ * Invokes a user reviver function if provided, preserving receiver and arguments.
+ *
+ * @param {Reviver | undefined} reviver Custom reviver callback.
+ * @param {any} thisArg Receiver value (`this`) for the callback.
+ * @param {string | number | undefined} key Current property key or array index.
+ * @param {any} value Current value.
+ * @param {{ source: string }} [context] Native JSON.parse reviver context when available.
+ * @returns {any} Transformed value or original value when reviver is absent.
+ */
+const applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+
+  return reviver.call(thisArg, key, value, context);
+};
 
 /**
  * Iteratively converts a JS value to a JSON string.
@@ -31212,10 +31438,11 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
   const propertyList = Array.isArray(replacer)
     ? new Set(replacer.map(String))
     : null;
+  const supportsRawJSON = "rawJSON" in JSON;
 
   /**
-   * Prepares a value for stringification by resolving toJSON, handling BigInts,
-   * applying custom replacers, and unwrapping primitive objects.
+   * Prepares a value for stringification by resolving toJSON, applying custom replacers,
+   * handling BigInts/noise strings, and unwrapping primitive objects.
    *
    * @param {object|Array} parent The parent object or array holding the value.
    * @param {string} key The key associated with the value.
@@ -31230,20 +31457,6 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       val = val.toJSON(key);
     }
 
-    const isNoise = typeof val === "string" && noiseValue.test(val);
-
-    if (isNoise) return val + "n";
-
-    const isBigInt = typeof val === "bigint";
-
-    if (isBigInt) {
-      const supportsRawJSON = "rawJSON" in JSON;
-
-      if (supportsRawJSON) return JSON.rawJSON(val.toString());
-
-      return val.toString() + "n";
-    }
-
     const isPostReplacerObject = val !== null && typeof val === "object";
 
     if (isPostReplacerObject) {
@@ -31255,6 +31468,16 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
       if (isPrimitiveWrapper) {
         val = val.valueOf();
       }
+    }
+
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+
+      return val.toString() + "n";
     }
 
     return val;
@@ -31274,19 +31497,32 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
     return originalStringify(rootProcessed);
   }
 
-  const chunks = [];
+  /**
+   * Creates an iterative traversal stack frame for an object or array.
+   *
+   * @param {object|Array} parent Parent container.
+   * @param {string} key Property key or array index in parent.
+   * @param {object|Array} val Current container value.
+   * @returns {object} Stack frame descriptor.
+   */
+  const createStackNode = (parent, key, val) => {
+    const isArray = Array.isArray(val);
 
-  const stack = [
-    {
-      parent: { "": rootProcessed },
-      key: "",
-      val: rootProcessed,
-      isArray: Array.isArray(rootProcessed),
-      keys: Array.isArray(rootProcessed) ? null : Object.keys(rootProcessed),
+    return {
+      parent,
+      key,
+      val,
+      isArray,
+      length: isArray ? val.length : 0,
+      keys: isArray ? null : Object.keys(val),
       index: 0,
       first: true,
-    },
-  ];
+    };
+  };
+
+  const chunks = [];
+
+  const stack = [createStackNode({ "": rootProcessed }, "", rootProcessed)];
 
   const visited = new WeakSet([rootProcessed]);
 
@@ -31300,7 +31536,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
     let isDone = false;
 
     if (node.isArray) {
-      if (node.index < node.val.length) {
+      if (node.index < node.length) {
         if (!node.first) chunks.push(",");
 
         const childRaw = node.val[node.index];
@@ -31322,15 +31558,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 
             visited.add(childVal);
 
-            stack.push({
-              parent: node.val,
-              key: String(node.index),
-              val: childVal,
-              isArray: Array.isArray(childVal),
-              keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-              index: 0,
-              first: true,
-            });
+            stack.push(createStackNode(node.val, String(node.index), childVal));
 
             node.first = false;
             node.index++;
@@ -31373,15 +31601,7 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 
           visited.add(childVal);
 
-          stack.push({
-            parent: node.val,
-            key: k,
-            val: childVal,
-            isArray: Array.isArray(childVal),
-            keys: Array.isArray(childVal) ? null : Object.keys(childVal),
-            index: 0,
-            first: true,
-          });
+          stack.push(createStackNode(node.val, k, childVal));
 
           node.first = false;
 
@@ -31414,6 +31634,45 @@ const stringifyIteratively = (rootValue, replacer, spaceParam) => {
 };
 
 /**
+ * Builds a native JSON.stringify replacer callback that filters object keys by allowlist,
+ * invokes custom replacers on original values, marks noise strings, and maps BigInts.
+ *
+ * @param {Replacer | Array<string | number> | null | undefined} replacer User replacer function or property allowlist.
+ * @param {(val: bigint) => any} mapBigInt Mapper converting BigInt values to JSON.rawJSON or suffixed strings.
+ * @param {boolean} markNoise Whether to append an extra `"n"` to noise strings for fallback unescaping.
+ * @returns {(this: any, key: string, val: any) => any} Replacer callback for native JSON.stringify.
+ */
+const createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+  let isTopLevel = true;
+
+  return function (key, val) {
+    const isPlainHolderObject =
+      typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey =
+      !isTopLevel &&
+      propertyList !== null &&
+      isPlainHolderObject &&
+      !propertyList.has(String(key));
+
+    isTopLevel = false;
+    if (isFilteredKey) return undefined;
+
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+
+    return val;
+  };
+};
+
+/**
  * Converts a JavaScript value to a JSON string.
  *
  * Supports serialization of BigInt values using two strategies:
@@ -31437,57 +31696,34 @@ const JSONStringify = (value, replacer, space) => {
     if (supportsRawJSON) {
       return originalStringify(
         value,
-        (key, val) => {
-          if (typeof val === "bigint") return JSON.rawJSON(val.toString());
-
-          const hasFunctionReplacer = typeof replacer === "function";
-
-          if (hasFunctionReplacer) ;
-
-          const isKeyInArrayReplacer =
-            Array.isArray(replacer) && replacer.includes(key);
-
-          if (isKeyInArrayReplacer) return val;
-
-          return val;
-        },
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false,
+        ),
         space,
       );
     }
 
-    if (!value) return originalStringify(value, replacer, space);
+    // `0n` is falsy but must go through the BigInt path
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
 
     const convertedToCustomJSON = originalStringify(
       value,
-      (key, val) => {
-        const isNoise = typeof val === "string" && noiseValue.test(val);
-
-        if (isNoise) return val.toString() + "n"; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
-
-        if (typeof val === "bigint") return val.toString() + "n";
-
-        const hasFunctionReplacer = typeof replacer === "function";
-
-        if (hasFunctionReplacer) ;
-
-        const isKeyInArrayReplacer =
-          Array.isArray(replacer) && replacer.includes(key);
-
-        if (isKeyInArrayReplacer) return val;
-
-        return val;
-      },
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
       space,
     );
+
+    if (convertedToCustomJSON === undefined) return undefined;
 
     const processedJSON = convertedToCustomJSON.replace(
       bigIntsStringify,
       "$1$2$3",
     ); // Delete one "n" off the end of every BigInt value
 
-    const denoisedJSON = processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
-
-    return denoisedJSON;
+    return processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
   } catch (error) {
     if (error instanceof RangeError) {
       const convertedJSON = stringifyIteratively(value, replacer);
@@ -31549,16 +31785,15 @@ const isContextSourceSupported = () => {
  * @param {Reviver} [userReviver] User's custom reviver function.
  * @returns {any} The transformed value.
  */
-const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
-  const isCustomFormatBigInt =
-    typeof value === "string" && customFormat.test(value);
+const convertMarkedBigIntsReviver = function (
+  key,
+  value,
+  context,
+  userReviver,
+) {
+  value = decodeMarkedString(value);
 
-  if (isCustomFormatBigInt) return BigInt(value.slice(0, -1));
-
-  const isNoiseValue = typeof value === "string" && noiseValue.test(value);
-  if (isNoiseValue) return value.slice(0, -1);
-
-  return value;
+  return applyUserReviver(userReviver, this, key, value, context);
 };
 
 /**
@@ -31573,17 +31808,19 @@ const convertMarkedBigIntsReviver = (key, value, context, userReviver) => {
  * @returns {any} Parsed JavaScript value.
  */
 const JSONParseV2 = (text, reviver) => {
-  return JSON.parse(text, (key, value, context) => {
+  return JSON.parse(text, function (key, value, context) {
     const isNumber = typeof value === "number";
-    const isOutOfBounds =
-      value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER;
-    const isBigNumber = isNumber && isOutOfBounds;
-    const isInt = context && intRegex.test(context.source);
-    const isBigInt = isBigNumber && isInt;
+    const isBigNumber =
+      isNumber &&
+      (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
+    const hasSource =
+      context !== undefined && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
 
-    if (isBigInt) return BigInt(context.source);
+    if (isBigInt) value = BigInt(context.source);
 
-    return value;
+    return applyUserReviver(reviver, this, key, value, context);
   });
 };
 
@@ -31592,6 +31829,24 @@ const MAX_DIGITS = MAX_INT.length;
 const stringsOrLargeNumbers =
   /"(?:[^"\\]|\\.)*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
 const noiseValueWithQuotes = /^"-?\d+n+"$/; // Noise - strings that match the custom format before being converted to it
+const jsonWhitespace = new Set([" ", "\t", "\r", "\n"]);
+
+/**
+ * Checks whether the next non-whitespace character starting at `startIndex` is `:`.
+ *
+ * @param {string} text Full JSON string.
+ * @param {number} startIndex Offset immediately after the matched string token.
+ * @returns {boolean} True if `:` follows optional JSON whitespace.
+ */
+const isFollowedByColon = (text, startIndex) => {
+  let index = startIndex;
+
+  while (jsonWhitespace.has(text[index])) {
+    index++;
+  }
+
+  return text[index] === ":";
+};
 
 /**
  * Iteratively traverses the parsed object bottom-up (post-order),
@@ -31624,26 +31879,21 @@ const applyReviverIteratively = (parsed, userReviver) => {
       }
     } else {
       const { parent, key } = node;
-      let value = parent[key];
+      let value = decodeMarkedString(parent[key]);
 
-      if (typeof value === "string") {
-        const isCustomFormatBigInt = customFormat.test(value);
-
-        if (isCustomFormatBigInt) {
-          value = BigInt(value.slice(0, -1));
-        } else {
-          const isNoise = noiseValue.test(value);
-
-          if (isNoise) value = value.slice(0, -1);
-        }
-      }
+      value = applyUserReviver(userReviver, parent, key, value);
 
       const isDeleted = value === undefined;
 
       if (isDeleted) {
-        delete parent[key];
+        Reflect.deleteProperty(parent, key);
       } else {
-        parent[key] = value;
+        Reflect.defineProperty(parent, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
 
       stack.pop();
@@ -31662,11 +31912,18 @@ const applyReviverIteratively = (parsed, userReviver) => {
 const serializeBigInts = (text) => {
   return text.replace(
     stringsOrLargeNumbers,
-    (match, digits, fractional, exponential) => {
+    (match, digits, fractional, exponential, offset) => {
       const isString = match[0] === '"';
       const isNoise = isString && noiseValueWithQuotes.test(match);
 
-      if (isNoise) return match.substring(0, match.length - 1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+      if (isNoise) {
+        const afterMatch = offset + match.length;
+        const isPropertyName = isFollowedByColon(text, afterMatch);
+
+        if (isPropertyName) return match;
+
+        return match.slice(0, -1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+      }
 
       const hasFractionalOrExponential = fractional || exponential;
 
@@ -31687,6 +31944,17 @@ const serializeBigInts = (text) => {
 };
 
 /**
+ * Wraps a reviver callback to record whether an exception originated inside user code.
+ *
+ * @param {Reviver | undefined} reviver User reviver callback.
+ * @param {() => void} onError Callback invoked if `reviver` throws.
+ * @returns {Reviver | undefined} Guarded reviver function or original non-function value.
+ */
+const createGuardedReviver = (reviver, onError) => {
+  return reviver;
+};
+
+/**
  * Converts a JSON string into a JavaScript value.
  *
  * Supports parsing of large integers using two strategies:
@@ -31704,23 +31972,31 @@ const serializeBigInts = (text) => {
  * @throws {SyntaxError} If text is not valid JSON.
  */
 const JSONParse = (text, reviver) => {
-  if (!text) return originalParse(text, reviver);
+  // Native JSON.parse coerces non-string input via toString, so delegate to it
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
+  const guardedReviver = createGuardedReviver(reviver);
 
   try {
-    if (isContextSourceSupported()) return JSONParseV2(text, reviver); // Shortcut to a faster (2x) and simpler version
+    if (isContextSourceSupported()) return JSONParseV2(text, guardedReviver); // Shortcut to a faster (2x) and simpler version
 
     // Find and mark big numbers with "n"
     const serializedData = serializeBigInts(text);
 
-    return originalParse(serializedData, (key, value, context) =>
-      convertMarkedBigIntsReviver(key, value, context, reviver),
-    );
+    return originalParse(serializedData, function (key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        guardedReviver,
+      );
+    });
   } catch (error) {
-    if (error instanceof RangeError) {
+    if (error instanceof RangeError && true) {
       const serializedData = serializeBigInts(text);
       const parsed = originalParse(serializedData);
 
-      return applyReviverIteratively(parsed);
+      return applyReviverIteratively(parsed, reviver);
     }
 
     throw error;
@@ -31769,7 +32045,7 @@ class RequestError extends Error {
 // pkg/dist-src/index.js
 
 // pkg/dist-src/version.js
-var VERSION$6 = "10.0.16";
+var VERSION$6 = "10.0.19";
 
 // pkg/dist-src/defaults.js
 var defaults_default = {
@@ -31840,10 +32116,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url,
     status,
@@ -31913,7 +32186,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -31925,9 +32198,9 @@ function toErrorMessage(data) {
   if (typeof data === "object" && data !== null && "message" in data) {
     const objectData = data;
     const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
-    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 
 // pkg/dist-src/with-defaults.js
@@ -35142,31 +35415,12 @@ function partialMatch(patterns, itemPath) {
     return patterns.some(x => !x.negate && x.partialMatch(itemPath));
 }
 
-const balanced = (a, b, str) => {
-    const ma = a instanceof RegExp ? maybeMatch(a, str) : a;
-    const mb = b instanceof RegExp ? maybeMatch(b, str) : b;
-    const r = ma !== null && mb != null && range$2(ma, mb, str);
-    return (r && {
-        start: r[0],
-        end: r[1],
-        pre: str.slice(0, r[0]),
-        body: str.slice(r[0] + ma.length, r[1]),
-        post: str.slice(r[1] + mb.length),
-    });
-};
-const maybeMatch = (reg, str) => {
-    const m = str.match(reg);
-    return m ? m[0] : null;
-};
-const range$2 = (a, b, str) => {
+const range$3 = (a, b, str) => {
     let begs, beg, left, right = undefined, result;
     let ai = str.indexOf(a);
     let bi = str.indexOf(b, ai + 1);
     let i = ai;
     if (ai >= 0 && bi > 0) {
-        if (a === b) {
-            return [ai, bi];
-        }
         begs = [];
         left = str.length;
         while (i >= 0 && !result) {
@@ -35196,16 +35450,18 @@ const range$2 = (a, b, str) => {
     return result;
 };
 
-const escSlash = '\0SLASH' + Math.random() + '\0';
-const escOpen = '\0OPEN' + Math.random() + '\0';
-const escClose = '\0CLOSE' + Math.random() + '\0';
-const escComma = '\0COMMA' + Math.random() + '\0';
-const escPeriod = '\0PERIOD' + Math.random() + '\0';
+const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\x01';
+const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\x01';
+const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\x01';
+const escComma = '\0COMMA' + Math.random().toFixed(16) + '\x01';
+const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\x01';
+const escRewrittenClose = '\0RCLOS' + Math.random().toFixed(16) + '\x01';
 const escSlashPattern = new RegExp(escSlash, 'g');
 const escOpenPattern = new RegExp(escOpen, 'g');
 const escClosePattern = new RegExp(escClose, 'g');
 const escCommaPattern = new RegExp(escComma, 'g');
 const escPeriodPattern = new RegExp(escPeriod, 'g');
+const escRewrittenClosePattern = new RegExp(escRewrittenClose, 'g');
 const slashPattern = /\\\\/g;
 const openPattern = /\\{/g;
 const closePattern = /\\}/g;
@@ -35241,10 +35497,30 @@ const EXPANSION_MAX_DEPTH = 1_000;
 // seconds to produce two results. `EXPANSION_MAX_REWRITES` bounds how many
 // times the scan may restart. Real `{a},b}` input needs a handful.
 const EXPANSION_MAX_REWRITES = 1_000;
+// `EXPANSION_MAX_STEPS` bounds the work one `expand` call does, which `max`,
+// `maxLength` and `maxDepth` don't: nested sets are rescanned at every level
+// and chained groups each rebuild up to `max` results, so 2KB of input could
+// block the event loop for over 30 seconds. Each character scanned, result
+// built and sequence value generated is a step, and each `expand_` call costs
+// `CALL_STEPS` more. Past the budget, the set being expanded and everything
+// after it stay literal. A glob needs a few hundred steps, and nesting all the
+// way to `EXPANSION_MAX_DEPTH` about 4M.
+const EXPANSION_MAX_STEPS = 20_000_000;
+// What one `expand_` call costs on top of what it scans and builds. Setting
+// one up takes about as long as scanning 16 characters, and a set whose
+// results are wrapped to be expanded again makes one call per result, each
+// scanning and building next to nothing: 64KB of
+// `('{{' + ','.repeat(316) + '}{' + ','.repeat(316) + '}}').repeat(n)` made
+// 4M such calls, which spent the budget three times as slowly as anything
+// else.
+const CALL_STEPS = 16;
 function numeric(str) {
     return !isNaN(str) ? parseInt(str, 10) : str.charCodeAt(0);
 }
 function escapeBraces(str) {
+    if (str.indexOf('\\') === -1) {
+        return str;
+    }
     return str
         .replace(slashPattern, escSlash)
         .replace(openPattern, escOpen)
@@ -35253,10 +35529,14 @@ function escapeBraces(str) {
         .replace(periodPattern, escPeriod);
 }
 function unescapeBraces(str) {
+    if (str.indexOf('\0') === -1) {
+        return str;
+    }
     return str
         .replace(escSlashPattern, '\\')
         .replace(escOpenPattern, '{')
         .replace(escClosePattern, '}')
+        .replace(escRewrittenClosePattern, '}')
         .replace(escCommaPattern, ',')
         .replace(escPeriodPattern, '.');
 }
@@ -35266,12 +35546,226 @@ function pushAll(target, items) {
         target.push(items[i]);
     }
 }
+// The length `str` will have once unescaped, which is what `maxLength` bounds.
+// Each sentinel stands for one character but is about 25 long, so counting it
+// as is truncated escaped input far below the limit. A string can only hold a
+// sentinel if escaping or the rewrite put one in; otherwise its length is
+// taken as is, since searching it would flatten every concatenated result.
+function unescapedLength(str, budget) {
+    return budget.escaped || budget.rewrote ?
+        unescapeBraces(str).length
+        : str.length;
+}
+// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
+// and charged for the characters it walks: up to the group's `}`, or the
+// whole string when there is no match or unmatched `{` come first, which
+// `unmatched` then flags for masking. Once a call overdraws the budget, it
+// and every later one return undefined, so the rest stays literal.
+function balancedWithBudget(str, masked, budget) {
+    if (budget.remaining < 0) {
+        return undefined;
+    }
+    const r = range$3('{', '}', masked);
+    const unmatched = r !== undefined && masked.indexOf('{') < r[0];
+    budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
+    if (!r || budget.remaining < 0) {
+        return undefined;
+    }
+    return {
+        end: r[1],
+        pre: str.slice(0, r[0]),
+        body: str.slice(r[0] + 1, r[1]),
+        post: str.slice(r[1] + 1),
+        unmatched,
+    };
+}
+// `masked` with every `{` that has no matching `}` swapped for a `\0`, which
+// keeps the length, so a scan of it still lines up with the string it was
+// made from. Such a `{` is literal either way, but `balanced` only learns that
+// one is unmatched by reading to the end of the string, so with one at the
+// head of every group (`'{a,{b,c}'.repeat(n)`) each scan read the rest of the
+// input. That was quadratic, and once the step budget charged for it, it ran
+// out partway through and left the rest literal. A scan of the masked copy
+// stops at the group's `}`. It is one pass, charged as such.
+function maskUnmatchedOpens(masked, budget) {
+    budget.remaining -= masked.length;
+    const open = [];
+    for (let i = 0; i < masked.length; i++) {
+        const c = masked.charCodeAt(i);
+        if (c === 0x7b) {
+            open.push(i);
+        }
+        else if (c === 0x7d && open.length) {
+            open.pop();
+        }
+    }
+    let out = '';
+    let last = 0;
+    for (let i = 0; i < open.length; i++) {
+        const at = open[i];
+        out += masked.slice(last, at) + '\0';
+        last = at + 1;
+    }
+    return out + masked.slice(last);
+}
+// Whether `str` has a `,` not followed by another `,`, with a `}` after it on
+// the same line - what `/,(?!,).*\}/.test(str)` asks, answered in one pass from
+// the end. The regex tries every `,` and backtracks through the rest of its
+// line from each, which is quadratic, and the `{a},b}` rewrite asks again on
+// every pass. Like a scan, it is charged for the whole string and refused if
+// that overdraws the budget.
+function commaSetFollows(str, budget) {
+    budget.remaining -= str.length;
+    if (budget.remaining < 0) {
+        return false;
+    }
+    // Whether a `}` follows the current position before the line ends
+    let close = false;
+    for (let i = str.length - 1; i >= 0; i--) {
+        const c = str.charCodeAt(i);
+        if (c === 0x7d) {
+            close = true;
+        }
+        else if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+            // A line terminator, which `.` does not match
+            close = false;
+        }
+        else if (c === 0x2c && close && str.charCodeAt(i + 1) !== 0x2c) {
+            return true;
+        }
+    }
+    return false;
+}
+const numericSequencePattern = /^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/;
+const alphaSequencePattern = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;
+// Inspect the body of a group that is neither a sequence nor a comma set
+// (so `body` has balanced braces and no `,`), charged against `budget`:
+// - `'topLevelSeq'`: `body` has a top-level `..` not directly before `}`
+//   (including a `}` escaped by the `{a},b}` rewrite). In bash's
+//   `brace_gobbler`, such a group closes at its own `}` and stays literal
+//   along with anything nested in it.
+// - `'nestedSeq'`: no top-level `..`, and `body` holds a nested valid
+//   sequence reachable within `maxInnerDepth` (not preceded by `$` and not
+//   inside an enclosing group whose own body has a top-level `..`).
+// - `'none'`: neither, so the group cannot expand anything inside it.
+function scanLiteralBody(body, maxInnerDepth, budget) {
+    if (body.indexOf('..') === -1) {
+        return 'none';
+    }
+    budget.remaining -= body.length;
+    if (budget.remaining < 0) {
+        // Budget exhausted; caller checks `budget.remaining < 0` before using this.
+        return 'none';
+    }
+    const frames = [];
+    let hasNested = false;
+    for (let i = 0; i < body.length; i++) {
+        const c = body.charCodeAt(i);
+        if (c === 0x7b) {
+            const top = frames[frames.length - 1];
+            if (top) {
+                top.hasChild = true;
+            }
+            frames.push({
+                start: i,
+                dollar: i > 0 && body.charCodeAt(i - 1) === 0x24,
+                hasChild: false,
+                hasSeqDots: false,
+                hasValid: false,
+            });
+        }
+        else if (c === 0x7d) {
+            const frame = frames.pop();
+            // `body` has balanced braces, so `frames` is non-empty here.
+            /* c8 ignore start */
+            if (!frame) {
+                continue;
+            }
+            /* c8 ignore stop */
+            const frameDepth = frames.length + 1;
+            let expands = false;
+            if (!frame.dollar) {
+                if (frame.hasChild) {
+                    expands = !frame.hasSeqDots && frame.hasValid;
+                }
+                else if (frame.hasSeqDots && frameDepth <= maxInnerDepth) {
+                    const inner = body.slice(frame.start + 1, i);
+                    expands =
+                        numericSequencePattern.test(inner) ||
+                            alphaSequencePattern.test(inner);
+                }
+            }
+            if (expands) {
+                const parent = frames[frames.length - 1];
+                if (parent) {
+                    parent.hasValid = true;
+                }
+                else {
+                    hasNested = true;
+                }
+            }
+        }
+        else if (c === 0x2e && body.charCodeAt(i + 1) === 0x2e) {
+            const top = frames[frames.length - 1];
+            if (!top) {
+                if (i + 2 < body.length &&
+                    !body.startsWith(escRewrittenClose, i + 2)) {
+                    return 'topLevelSeq';
+                }
+            }
+            else if (body.charCodeAt(i + 2) !== 0x7d &&
+                !body.startsWith(escRewrittenClose, i + 2)) {
+                top.hasSeqDots = true;
+            }
+        }
+    }
+    return hasNested ? 'nestedSeq' : 'none';
+}
+// Bash closes a group at a later `}` when a top-level `,` or `..` (not
+// directly before `}`) comes first (`{a}..{1..2}}`). Returns the index of that
+// `}`, or -1 if none is found. Charged for the prefix scanned; overdrawing
+// leaves `budget.remaining` negative so the caller keeps the rest literal.
+function runsPast(str, budget) {
+    const limit = Math.min(str.length, budget.remaining + 1);
+    let depth = 0;
+    let separated = false;
+    for (let i = 0; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 0x7b) {
+            depth++;
+        }
+        else if (c === 0x7d) {
+            if (depth > 0) {
+                depth--;
+            }
+            else if (separated) {
+                budget.remaining -= i + 1;
+                return i;
+            }
+        }
+        else if (depth === 0) {
+            if (c === 0x2c ||
+                (c === 0x2e &&
+                    str.charCodeAt(i + 1) === 0x2e &&
+                    str.charCodeAt(i + 2) !== 0x7d &&
+                    !str.startsWith(escRewrittenClose, i + 2))) {
+                separated = true;
+            }
+        }
+    }
+    budget.remaining -= str.length;
+    return -1;
+}
 /**
  * Basically just str.split(","), but handling cases
  * where we have nested braced sections, which should be
  * treated as individual members, like {a,{b,c},d}
+ *
+ * Returns `undefined` if the step budget runs out before the whole set is
+ * split, since splitting what is left on every comma would tear apart the
+ * nested sets it still holds.
  */
-function parseCommaParts(str) {
+function parseCommaParts(str, budget) {
     const parts = [];
     // Walk the brace groups iteratively. Recursing on `post` once per group let a
     // chain of them exhaust the stack - the parsing-side counterpart to
@@ -35281,7 +35775,11 @@ function parseCommaParts(str) {
     // The part the next chunk continues
     let carry = '';
     for (;;) {
-        const m = balanced('{', '}', str);
+        // A set's body holds no unmatched `{`, so there is nothing to mask.
+        const m = balancedWithBudget(str, str, budget);
+        if (budget.remaining < 0) {
+            return undefined;
+        }
         if (!m) {
             const tail = str.split(',');
             tail[0] = carry + tail[0];
@@ -35301,11 +35799,23 @@ function parseCommaParts(str) {
         str = post;
     }
 }
+// An option that is left out, or that is NaN, gets its default. Every
+// comparison against NaN is false, so a NaN bound would never be reached:
+// `{ maxSteps: NaN }` let 15KB of input block the event loop for 16 seconds,
+// and `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
+// `Infinity` to lift a bound.
+function bound(value, fallback) {
+    return value === undefined || isNaN(value) ? fallback : value;
+}
 function expand(str, options = {}) {
     if (!str) {
         return [];
     }
-    const { max = EXPANSION_MAX, maxLength = EXPANSION_MAX_LENGTH, maxDepth = EXPANSION_MAX_DEPTH, maxRewrites = EXPANSION_MAX_REWRITES, } = options;
+    const max = bound(options.max, EXPANSION_MAX);
+    const maxLength = bound(options.maxLength, EXPANSION_MAX_LENGTH);
+    const maxDepth = bound(options.maxDepth, EXPANSION_MAX_DEPTH);
+    const maxRewrites = bound(options.maxRewrites, EXPANSION_MAX_REWRITES);
+    const maxSteps = bound(options.maxSteps, EXPANSION_MAX_STEPS);
     // I don't know why Bash 4.3 does this, but it does.
     // Anything starting with {} will have the first two bytes preserved
     // but *only* at the top level, so {},a}b will not expand to anything,
@@ -35315,7 +35825,21 @@ function expand(str, options = {}) {
     if (str.slice(0, 2) === '{}') {
         str = '\\{\\}' + str.slice(2);
     }
-    return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, true).map(unescapeBraces);
+    const escaped = escapeBraces(str);
+    const budget = {
+        remaining: maxSteps,
+        rewrote: false,
+        escaped: escaped !== str,
+    };
+    const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+    // A sentinel can only come from escaping or from the `{a},b}` rewrite (input
+    // cannot hold one, since each has a random part), and every result is built
+    // from the escaped string, braces, commas and sequence values, so with
+    // neither there is nothing to unescape.
+    if (escaped === str && !budget.rewrote) {
+        return out;
+    }
+    return out.map(unescapeBraces);
 }
 function embrace(str) {
     return '{' + str + '}';
@@ -35333,30 +35857,63 @@ function gte(i, y) {
 // number of results at `max` and the total number of characters at `maxLength`.
 // This is the one place output grows, so bounding it here keeps the single
 // accumulator - and therefore memory - flat regardless of how many brace groups
-// are combined (CVE-2026-14257).
-function combine(acc, pre, values, max, maxLength, dropEmpties) {
+// are combined (CVE-2026-14257). Each result built is a step, since `max` and
+// `maxLength` bound one combination, not how many brace groups are combined.
+// Once a string can hold a sentinel, its length is no longer its output length,
+// and measuring `acc` again for every brace group would be quadratic. So from
+// then on the output length of each result is pushed onto `lengths`, and is
+// read back from `accLengths` when `acc` is combined in turn. A string in `acc`
+// that has none there was built before any sentinel could be in it.
+function combine(acc, accLengths, pre, values, max, maxLength, dropEmpties, budget, lengths = []) {
     const out = [];
     let length = 0;
-    for (let a = 0; a < acc.length; a++) {
-        for (let v = 0; v < values.length; v++) {
+    // Bash drops empty results at the top level, and they don't count against
+    // `max`, so `max` bounds the number of *kept* results. Only an empty
+    // `acc[a] + pre` can make one, so for those the empty values are skipped
+    // without being visited. Visiting them one at a time let a set of empties
+    // cost `acc.length * values.length` while keeping nothing.
+    let nonEmpty;
+    const measure = budget.escaped || budget.rewrote;
+    const preLength = unescapedLength(pre, budget);
+    // The output length of each value, measured the first time it is used rather
+    // than once for every prefix it is combined with.
+    const valueLengths = [];
+    const nonEmptyLengths = [];
+    outer: for (let a = 0; a < acc.length; a++) {
+        const prefix = acc[a] + pre;
+        const prefixLength = measure ?
+            (accLengths[a] ?? acc[a].length) + preLength
+            : prefix.length;
+        let vs = values;
+        let vLengths = valueLengths;
+        if (dropEmpties && !prefix) {
+            if (!nonEmpty)
+                nonEmpty = values.filter(v => v);
+            vs = nonEmpty;
+            vLengths = nonEmptyLengths;
+        }
+        for (let v = 0; v < vs.length; v++) {
             if (out.length >= max)
-                return out;
-            const expansion = acc[a] + pre + values[v];
-            // Bash drops empty results at the top level. Skip them before they count
-            // against `max`, so `max` bounds the number of *kept* results.
-            if (dropEmpties && !expansion)
-                continue;
-            if (length + expansion.length > maxLength)
-                return out;
-            out.push(expansion);
-            length += expansion.length;
+                break outer;
+            const value = vs[v];
+            const valueLength = measure ?
+                (vLengths[v] ??= unescapeBraces(value).length)
+                : value.length;
+            const expansionLength = prefixLength + valueLength;
+            if (length + expansionLength > maxLength)
+                break outer;
+            out.push(prefix + value);
+            if (measure)
+                lengths.push(expansionLength);
+            length += expansionLength;
         }
     }
+    budget.remaining -= out.length;
     return out;
 }
 // The expansion values of a single numeric (`1..5`) or alphabetic (`a..e..2`)
-// sequence body.
-function expandSequence(body, isAlphaSequence, max, maxLength) {
+// sequence body, or `undefined` if the step budget runs out generating them.
+function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
     const n = body.split(/\.\./);
     const N = [];
     // A sequence body always splits into two or three parts, but the compiler
@@ -35378,9 +35935,22 @@ function expandSequence(body, isAlphaSequence, max, maxLength) {
         incr *= -1;
         test = gte;
     }
-    const pad = n.some(isPadded);
+    // Like Bash, only the endpoints set the width: `{1..10..02}` is `1 3 5 7 9`.
+    const pad = isPadded(n[0]) || isPadded(n[1]);
+    // A padded value is built a character at a time to `width`, which the input
+    // sets, so it costs one step per character: 64KB of
+    // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
+    // one step per value.
+    const cost = pad ? width : 1;
     let length = 0;
     for (let i = x; test(i, y) && N.length < max; i += incr) {
+        // Each value is a step. `max` and `maxLength` bound one sequence, but a
+        // chain of them still generated up to `max` values each, however few
+        // combining could keep.
+        budget.remaining -= cost;
+        if (budget.remaining < 0) {
+            return undefined;
+        }
         let c;
         if (isAlphaSequence) {
             c = String.fromCharCode(i);
@@ -35410,7 +35980,9 @@ function expandSequence(body, isAlphaSequence, max, maxLength) {
     }
     return N;
 }
-function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
+function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTop) {
+    // An overdraft here makes the first scan refuse, so `str` stays literal.
+    budget.remaining -= CALL_STEPS;
     // Too deeply nested to keep following: treat the rest as literal, the same
     // way a group that cannot expand is already handled. Truncating rather than
     // throwing keeps `expand` total, matching `max` and `maxLength`.
@@ -35424,6 +35996,7 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
     // longer overflow the stack, and leaves a single accumulator whose size
     // `maxLength` bounds directly (CVE-2026-14257).
     let acc = [''];
+    let accLengths = [];
     // Bash drops empty results, but only when the *first* top-level group is a
     // comma set - a sequence like `{a..\}` may legitimately yield ''. The drop
     // is on the final strings, so it is applied to whichever `combine` produces
@@ -35433,57 +36006,167 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
     let rewrites = 0;
     let dropEmpties = false;
     let firstGroup = true;
+    // `str` with its unmatched `{` masked, once a scan has run into them
+    let masked = str;
+    // Each suffix check stays false for every later tail once it fails once.
+    let noCommaSet = false;
+    let noRunsPast = false;
+    // Literal text joined onto the next prefix, as in `{a}{1..3}`.
+    let pending = '';
     for (;;) {
-        const m = balanced('{', '}', str);
-        // No brace set left: the rest of the string is literal.
+        const m = balancedWithBudget(str, masked, budget);
+        // No brace set left, or no step budget left to look for one: the rest of
+        // the string is literal.
         if (!m) {
-            return combine(acc, str, [''], max, maxLength, dropEmpties);
+            const tail = pending + str;
+            return combine(acc, accLengths, tail, [''], max, maxLength, dropEmpties, budget);
+        }
+        if (m.unmatched) {
+            masked = maskUnmatchedOpens(masked, budget);
         }
         // no need to expand pre, since it is guaranteed to be free of brace-sets
-        const pre = m.pre;
-        if (/\$$/.test(pre)) {
-            acc = combine(acc, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length);
+        const pre = pending + m.pre;
+        // This set and the rest of the string, literal: for a set that cannot
+        // expand, and for one the step budget runs out on. Once it is overdrawn,
+        // every set still being expanded, at every level, stays literal like this -
+        // otherwise each level above would go on combining, and wrapping and
+        // expanding again, results the budget was too small for.
+        const literal = () => combine(acc, accLengths, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
+        // Test `m.pre`, not `pre`: `pre` carries every literal group so far.
+        if (/\$$/.test(m.pre)) {
+            pending = '';
+            const lengths = [];
+            acc = combine(acc, accLengths, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+            accLengths = lengths;
             firstGroup = false;
             if (!m.post.length)
                 break;
             str = m.post;
+            masked = masked.slice(m.end + 1);
             continue;
         }
-        const isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-        const isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+        const isNumericSequence = numericSequencePattern.test(m.body);
+        const isAlphaSequence = alphaSequencePattern.test(m.body);
         const isSequence = isNumericSequence || isAlphaSequence;
         const isOptions = m.body.indexOf(',') >= 0;
         if (!isSequence && !isOptions) {
-            // {a},b}
-            if (rewrites < maxRewrites && m.post.match(/,(?!,).*\}/)) {
-                rewrites++;
-                str = m.pre + '{' + m.body + escClose + m.post;
-                isTop = true;
+            const bodyInfo = scanLiteralBody(m.body, maxDepth - depth, budget);
+            if (budget.remaining < 0) {
+                return literal();
+            }
+            // {a},b}, and a group bash would close later than this `}`. A body that
+            // already has a top-level `..` (not directly before `}`) closes at its
+            // own `}` in bash, so it skips both checks.
+            if (m.post.length && bodyInfo !== 'topLevelSeq') {
+                if (!noCommaSet && rewrites < maxRewrites) {
+                    if (commaSetFollows(m.post, budget)) {
+                        rewrites++;
+                        budget.rewrote = true;
+                        str = m.pre + '{' + m.body + escRewrittenClose + m.post;
+                        // Taking a `}` away never gives an unmatched `{` a partner, so what
+                        // is masked stays unmatched. The `{` it closed can be left without
+                        // one, and the next scan masks it.
+                        masked =
+                            masked.slice(0, m.end) +
+                                escRewrittenClose +
+                                masked.slice(m.end + 1);
+                        isTop = true;
+                        continue;
+                    }
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    noCommaSet = true;
+                }
+                if (!noRunsPast) {
+                    const past = runsPast(m.post, budget);
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    if (past >= 0) {
+                        firstGroup = false;
+                        pending = pre + '{' + m.body + '}' + m.post.slice(0, past + 1);
+                        str = m.post.slice(past + 1);
+                        masked = masked.slice(m.end + 1 + past + 1);
+                        continue;
+                    }
+                    noRunsPast = true;
+                }
+            }
+            // The group is not a set or a sequence, but bash still expands valid
+            // sequences nested in it and keeps its braces: {a{1..2}} ==> {a1} {a2}.
+            // A body with a top-level `..` stays literal, as {{1..2}..3} does in
+            // bash. Only recurse when `scanLiteralBody` found an expandable nested
+            // sequence, so deep nests with no valid sequence aren't rescanned at
+            // every level.
+            if (bodyInfo === 'nestedSeq') {
+                const inner = expand_(m.body, max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+                // The step budget ran out expanding the body.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
+                pending = '';
+                firstGroup = false;
+                const lengths = [];
+                const next = combine(acc, accLengths, pre, inner.map(embrace), max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+                // The step budget ran out combining the body's results in.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
+                acc = next;
+                accLengths = lengths;
+                if (!m.post.length)
+                    break;
+                str = m.post;
+                masked = masked.slice(m.end + 1);
                 continue;
             }
-            // Nothing here expands, so the whole remaining string is literal.
-            return combine(acc, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties);
+            // Nothing in this group expands, but the groups after it still can.
+            firstGroup = false;
+            pending = pre + '{' + m.body + '}';
+            str = m.post;
+            masked = masked.slice(m.end + 1);
+            continue;
         }
+        pending = '';
         if (firstGroup) {
             dropEmpties = isTop && !isSequence;
             firstGroup = false;
         }
         let values;
         if (isSequence) {
-            values = expandSequence(m.body, isAlphaSequence, max, maxLength);
+            values = expandSequence(m.body, isAlphaSequence, max, maxLength, budget);
+            if (!values) {
+                return literal();
+            }
         }
         else {
-            let n = parseCommaParts(m.body);
+            let n = parseCommaParts(m.body, budget);
+            // The step budget ran out partway through the set.
+            if (!n) {
+                return literal();
+            }
             if (n.length === 1 && n[0] !== undefined) {
                 // x{{a,b}}y ==> x{a}y x{b}y
-                n = expand_(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, false).map(embrace);
+                n = expand_(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false).map(embrace);
+                // The step budget ran out expanding the set's only part.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
                 //XXX is this necessary? Can't seem to hit it in tests.
                 /* c8 ignore start */
                 if (n.length === 1) {
-                    acc = combine(acc, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length);
+                    const lengths = [];
+                    const next = combine(acc, accLengths, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    acc = next;
+                    accLengths = lengths;
                     if (!m.post.length)
                         break;
                     str = m.post;
+                    masked = masked.slice(m.end + 1);
                     continue;
                 }
                 /* c8 ignore stop */
@@ -35502,24 +36185,36 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, isTop) {
             values = [];
             let valuesLength = 0;
             outer: for (let j = 0; j < n.length; j++) {
-                const expanded = expand_(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, false);
+                const expanded = expand_(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+                // The step budget ran out expanding a member.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
                 for (let k = 0; k < expanded.length; k++) {
                     const v = expanded[k];
                     if (dropsEmpties && !v)
                         continue;
-                    if (values.length >= max ||
-                        valuesLength + v.length > maxLength) {
+                    const vLength = unescapedLength(v, budget);
+                    if (values.length >= max || valuesLength + vLength > maxLength) {
                         break outer;
                     }
                     values.push(v);
-                    valuesLength += v.length;
+                    valuesLength += vLength;
                 }
             }
         }
-        acc = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length);
+        const lengths = [];
+        const next = combine(acc, accLengths, pre, values, max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+        // The step budget ran out combining the set's values in.
+        if (budget.remaining < 0) {
+            return literal();
+        }
+        acc = next;
+        accLengths = lengths;
         if (!m.post.length)
             break;
         str = m.post;
+        masked = masked.slice(m.end + 1);
     }
     return acc;
 }
@@ -43035,7 +43730,7 @@ The following characters are not allowed in files that are uploaded due to limit
     }
 }
 
-var version$1 = "6.2.1";
+var version$1 = "6.3.1";
 var require$$0$1 = {
 	version: version$1};
 
@@ -43309,8 +44004,9 @@ var __awaiter$9 = (undefined && undefined.__awaiter) || function (thisArg, _argu
 class ArtifactHttpClient {
     constructor(userAgent, maxAttempts, baseRetryIntervalMilliseconds, retryMultiplier) {
         this.maxAttempts = 5;
-        this.baseRetryIntervalMilliseconds = 3000;
+        this.baseRetryIntervalMilliseconds = 8000;
         this.retryMultiplier = 1.5;
+        this.retryTimeoutMilliseconds = 120000;
         const token = getRuntimeToken();
         this.baseUrl = getResultsServiceUrl();
         if (maxAttempts) {
@@ -43349,11 +44045,16 @@ class ArtifactHttpClient {
             let attempt = 0;
             let errorMessage = '';
             let rawBody = '';
+            let totalRetryWaitMilliseconds = 0;
             while (attempt < this.maxAttempts) {
                 let isRetryable = false;
+                let retryAfterSeconds;
                 try {
                     const response = yield operation();
                     const statusCode = response.message.statusCode;
+                    if (statusCode === HttpCodes.TooManyRequests) {
+                        retryAfterSeconds = this.getRetryAfterSeconds(response);
+                    }
                     rawBody = yield response.readBody();
                     debug(`[Response] - ${response.message.statusCode}`);
                     debug(`Headers: ${JSON.stringify(response.message.headers, null, 2)}`);
@@ -43391,9 +44092,16 @@ class ArtifactHttpClient {
                 if (attempt + 1 === this.maxAttempts) {
                     throw new Error(`Failed to make request after ${this.maxAttempts} attempts: ${errorMessage}`);
                 }
-                const retryTimeMilliseconds = this.getExponentialRetryTimeMilliseconds(attempt);
+                const retryTimeMilliseconds = retryAfterSeconds !== undefined
+                    ? retryAfterSeconds * 1000
+                    : this.getExponentialRetryTimeMilliseconds(attempt);
+                if (totalRetryWaitMilliseconds + retryTimeMilliseconds >
+                    this.retryTimeoutMilliseconds) {
+                    throw new Error(`Retry wait of ${retryTimeMilliseconds} ms would exceed the maximum total retry wait of ${this.retryTimeoutMilliseconds} ms: ${errorMessage}`);
+                }
                 info(`Attempt ${attempt + 1} of ${this.maxAttempts} failed with error: ${errorMessage}. Retrying request in ${retryTimeMilliseconds} ms...`);
                 yield this.sleep(retryTimeMilliseconds);
+                totalRetryWaitMilliseconds += retryTimeMilliseconds;
                 attempt++;
             }
             throw new Error(`Request failed`);
@@ -43415,6 +44123,17 @@ class ArtifactHttpClient {
             HttpCodes.TooManyRequests
         ];
         return retryableStatusCodes.includes(statusCode);
+    }
+    // Only positive integer seconds are supported, not HTTP-date values.
+    getRetryAfterSeconds(response) {
+        var _a;
+        const header = response.message.headers['retry-after'];
+        const value = (_a = (Array.isArray(header) ? header[0] : header)) === null || _a === void 0 ? void 0 : _a.trim();
+        if (value === undefined || !/^\d+$/.test(value)) {
+            return undefined;
+        }
+        const parsed = parseInt(value, 10);
+        return !isNaN(parsed) && parsed > 0 ? parsed : undefined;
     }
     sleep(milliseconds) {
         return __awaiter$9(this, void 0, void 0, function* () {
@@ -44300,7 +45019,7 @@ function createEmptyPipeline$1() {
  * Helper to determine when an input is a generic JS object.
  * @returns true when input is an object type that is not null, Array, RegExp, or Date.
  */
-function isObject$1(input) {
+function isObject$3(input) {
     return (typeof input === "object" &&
         input !== null &&
         !Array.isArray(input) &&
@@ -44315,7 +45034,7 @@ function isObject$1(input) {
  * @param e - Something caught by a catch clause.
  */
 function isError$1(e) {
-    if (isObject$1(e)) {
+    if (isObject$3(e)) {
         const hasName = typeof e.name === "string";
         const hasMessage = typeof e.message === "string";
         return hasName && hasMessage;
@@ -44341,6 +45060,7 @@ const defaultAllowedHeaderNames = [
     "ms-cv",
     "return-client-request-id",
     "traceparent",
+    "azure-deprecating",
     "Access-Control-Allow-Credentials",
     "Access-Control-Allow-Headers",
     "Access-Control-Allow-Methods",
@@ -44401,13 +45121,13 @@ class Sanitizer {
                     message: value.message,
                 };
             }
-            if (key === "headers" && isObject$1(value)) {
+            if (key === "headers" && isObject$3(value)) {
                 return this.sanitizeHeaders(value);
             }
             else if (key === "url" && typeof value === "string") {
                 return this.sanitizeUrl(value);
             }
-            else if (key === "query" && isObject$1(value)) {
+            else if (key === "query" && isObject$3(value)) {
                 return this.sanitizeQuery(value);
             }
             else if (key === "body") {
@@ -44423,7 +45143,7 @@ class Sanitizer {
                 // field with the autorest spec. No need to log it.
                 return undefined;
             }
-            else if (Array.isArray(value) || isObject$1(value)) {
+            else if (Array.isArray(value) || isObject$3(value)) {
                 if (seen.has(value)) {
                     return "[Circular]";
                 }
@@ -44561,6 +45281,10 @@ let RestError$1 = class RestError extends Error {
  * @param e - Something caught by a catch clause.
  */
 function isRestError$1(e) {
+    // This package declares RestError, so there is exactly one constructor that can produce it
+    // here and the cross-package `instanceof` restriction does not apply. The `name` check below
+    // is the fallback for a RestError built by a second copy of this package.
+    // eslint-disable-next-line no-restricted-syntax
     if (e instanceof RestError$1) {
         return true;
     }
@@ -44594,9 +45318,473 @@ const logger$4 = createClientLogger$1("ts-http-runtime");
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+/**
+ * Converts a flat `[name, value, ...]` raw header array to `[name, value]` pairs,
+ * or returns an existing pair array unchanged, preserving order and duplicates.
+ *
+ * @param headers - Header names and values in either array format.
+ * @returns The header pairs in their original order.
+ * @see https://nodejs.org/api/http.html#messagerawheaders
+ */
+function getHeaderPairs(headers) {
+    return Array.isArray(headers[0])
+        ? headers
+        : Array.from({ length: Math.ceil(headers.length / 2) }, (_, index) => [
+            headers[index * 2],
+            headers[index * 2 + 1],
+        ]);
+}
+function isIterable(value) {
+    return Symbol.iterator in value && typeof value[Symbol.iterator] === "function";
+}
+function removeContinueToken(value) {
+    if (typeof value === "string") {
+        const tokens = value.split(",");
+        const remaining = tokens.filter((token) => token.trim().toLowerCase() !== "100-continue");
+        if (remaining.length === tokens.length) {
+            return value;
+        }
+        return (remaining
+            .map((token) => token.trim())
+            .filter(Boolean)
+            .join(", ") || undefined);
+    }
+    if (Array.isArray(value)) {
+        const remaining = value.map(removeContinueToken).filter((entry) => entry !== undefined);
+        return remaining.length > 0 ? remaining : undefined;
+    }
+    return value;
+}
+function stripRequestBodyHeaders(request, removeFraming) {
+    const stripHeaderValue = (name, value) => {
+        const lowerName = name.toLowerCase();
+        if (removeFraming &&
+            (lowerName === "content-length" ||
+                lowerName === "transfer-encoding" ||
+                lowerName === "trailer")) {
+            return undefined;
+        }
+        return lowerName === "expect" ? removeContinueToken(value) : value;
+    };
+    const stripHeaderPairs = (pairs) => pairs.flatMap(([name, value]) => {
+        const updated = typeof name === "string" ? stripHeaderValue(name, value) : value;
+        return updated === undefined ? [] : [[name, updated]];
+    });
+    for (const [name, value] of request.headers) {
+        const updated = stripHeaderValue(name, value);
+        if (updated === undefined) {
+            request.headers.delete(name);
+        }
+        else if (typeof updated === "string" && updated !== value) {
+            request.headers.set(name, updated);
+        }
+    }
+    const overrides = request.requestOverrides;
+    if (!overrides || !("headers" in overrides)) {
+        return;
+    }
+    const headers = overrides.headers;
+    if (Array.isArray(headers)) {
+        const updatedPairs = stripHeaderPairs(getHeaderPairs(headers));
+        request.requestOverrides = {
+            ...overrides,
+            headers: Array.isArray(headers[0]) ? updatedPairs : updatedPairs.flat(),
+        };
+    }
+    else if (headers && typeof headers === "object" && isIterable(headers)) {
+        const pairs = Array.from(headers, (entry) => {
+            if (!Array.isArray(entry) || entry.length !== 2) {
+                throw new TypeError("Header entry must be a name/value pair");
+            }
+            return entry;
+        });
+        request.requestOverrides = { ...overrides, headers: stripHeaderPairs(pairs) };
+    }
+    else if (headers && typeof headers === "object") {
+        const updatedHeaders = {};
+        for (const [name, value] of Object.entries(headers)) {
+            const updated = stripHeaderValue(name, value);
+            if (updated !== undefined) {
+                updatedHeaders[name] = updated;
+            }
+        }
+        request.requestOverrides = { ...overrides, headers: updatedHeaders };
+    }
+}
+/**
+ * Removes only the 100-continue expectation from pipeline and replacement headers.
+ * Raw header arrays retain their shape, and caller-supplied override headers are not mutated.
+ * Iterable override collections are materialized as reusable name/value pairs.
+ *
+ * @param request - The request whose body is known to be empty.
+ */
+function removeExpectContinueHeader(request) {
+    stripRequestBodyHeaders(request, false);
+}
+/**
+ * Removes obsolete body framing, trailer declarations, and the 100-continue expectation
+ * after discarding a body.
+ *
+ * @param request - The request whose body has been discarded.
+ */
+function removeRequestBodyHeaders(request) {
+    stripRequestBodyHeaders(request, true);
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const EXPECT_CONTINUE_TIMEOUT_IN_MS = 1000;
+function getHeaderValues(headers, name) {
+    if (Array.isArray(headers)) {
+        return getHeaderPairs(headers)
+            .filter(([key]) => typeof key === "string" && key.toLowerCase() === name)
+            .flatMap(([, value]) => (Array.isArray(value) ? value : [value]));
+    }
+    if (headers && typeof headers === "object") {
+        if ("get" in headers && typeof headers.get === "function") {
+            const value = headers.get(name);
+            return value === undefined || value === null ? [] : [value];
+        }
+        let value;
+        for (const [key, entry] of Object.entries(headers)) {
+            if (key.toLowerCase() === name) {
+                value = entry;
+            }
+        }
+        return value === undefined ? [] : Array.isArray(value) ? value : [value];
+    }
+    return [];
+}
+function getEffectiveHeaderValues(request, name) {
+    const headers = request.requestOverrides && "headers" in request.requestOverrides
+        ? request.requestOverrides.headers
+        : request.headers;
+    return getHeaderValues(headers, name.toLowerCase());
+}
+function hasExpectContinue(request) {
+    return getEffectiveHeaderValues(request, "expect").some((value) => typeof value === "string" &&
+        value.split(",").some((token) => token.trim().toLowerCase() === "100-continue"));
+}
+function addHeader(headers, name, value) {
+    if (!Array.isArray(headers)) {
+        return { ...headers, [name]: value };
+    }
+    return Array.isArray(headers[0]) ? [...headers, [name, value]] : [...headers, name, value];
+}
+function hasHeader(headers, name) {
+    if (Array.isArray(headers)) {
+        return getHeaderPairs(headers).some(([key]) => typeof key === "string" && key.toLowerCase() === name);
+    }
+    return Object.keys(headers ?? {}).some((key) => key.toLowerCase() === name);
+}
+function addExpectContinueFraming(options, bodyLength) {
+    if (hasHeader(options.headers, "content-length") ||
+        hasHeader(options.headers, "transfer-encoding")) {
+        return;
+    }
+    options.headers = addHeader(options.headers, bodyLength === null ? "Transfer-Encoding" : "Content-Length", bodyLength === null ? "chunked" : String(bodyLength));
+}
+function createExpectContinueRequest(options) {
+    let fallback;
+    let waiting = true;
+    let bodyStarted = false;
+    let errorReported = false;
+    let request;
+    let bodyError;
+    const bodyStream = options.bodyStream;
+    // Error observation must not consume a caller-owned source before upload permission.
+    bodyStream?.once("error", onBodyError);
+    if (bodyStream && "errored" in bodyStream && bodyStream.errored instanceof Error) {
+        // destroy(error) may still have its error event queued on the next tick.
+        process.nextTick(onBodyError, bodyStream.errored);
+        return;
+    }
+    try {
+        request = options.createRequest(onResponse);
+    }
+    catch (error) {
+        onError(error);
+        return;
+    }
+    function stopWaiting(keepBodyObserved = false) {
+        waiting = false;
+        if (fallback !== undefined) {
+            clearTimeout(fallback);
+            fallback = undefined;
+        }
+        request?.removeListener("continue", sendBody);
+        request?.removeListener("socket", onSocket);
+        if (!keepBodyObserved) {
+            bodyStream?.removeListener("error", onBodyError);
+        }
+    }
+    function onError(error) {
+        const requestError = error instanceof Error ? error : new Error(String(error));
+        // destroy() may emit no error on a closed request, or emit this error again on a live one.
+        if (!errorReported) {
+            errorReported = true;
+            stopWaiting();
+            options.onError(requestError);
+        }
+        return requestError;
+    }
+    function onBodyError(error) {
+        if (errorReported || (!waiting && !bodyStarted)) {
+            return;
+        }
+        errorReported = true;
+        bodyError = error instanceof Error ? error : new Error(String(error));
+        stopWaiting();
+        options.onBodyError(error);
+        request?.destroy(bodyError);
+    }
+    function sendBody() {
+        if (!waiting) {
+            return;
+        }
+        bodyStarted = true;
+        stopWaiting(true);
+        try {
+            options.sendBody(request);
+        }
+        catch (error) {
+            onBodyError(error);
+        }
+        finally {
+            // The upload path now observes the source, including synchronous failures while piping.
+            bodyStream?.removeListener("error", onBodyError);
+        }
+    }
+    function onAbort() {
+        stopWaiting();
+        options.onAbort(request);
+    }
+    function onSocket() {
+        if (!waiting) {
+            return;
+        }
+        try {
+            request.flushHeaders();
+            if (!waiting) {
+                return;
+            }
+            // This ordered write excludes connection setup and preceding header writes from the timeout.
+            request.write("", (error) => {
+                if (error) {
+                    request.destroy(onError(error));
+                }
+                else if (waiting) {
+                    fallback = setTimeout(sendBody, EXPECT_CONTINUE_TIMEOUT_IN_MS);
+                }
+            });
+        }
+        catch (error) {
+            request.destroy(onError(error));
+        }
+    }
+    function onResponse(response) {
+        stopWaiting();
+        if (!bodyStarted) {
+            request.shouldKeepAlive = false;
+            const destroyRequest = () => {
+                response.removeListener("end", destroyRequest);
+                response.removeListener("close", destroyRequest);
+                request.destroy();
+            };
+            response.once("end", destroyRequest);
+            response.once("close", destroyRequest);
+            if (response.readableEnded || response.destroyed) {
+                destroyRequest();
+            }
+        }
+        options.onResponse(response);
+    }
+    request.once("error", onError);
+    if (bodyError) {
+        request.destroy(bodyError);
+        return;
+    }
+    if (options.abortSignal.aborted) {
+        onAbort();
+        return;
+    }
+    options.abortSignal.addEventListener("abort", onAbort, { once: true });
+    // Request close can precede consumption of buffered response data.
+    // Keep private abort forwarding until sendRequest's outer lifecycle disconnects the caller.
+    request.once("close", () => stopWaiting());
+    if (request.destroyed || request.closed) {
+        stopWaiting();
+    }
+    if (!waiting) {
+        return;
+    }
+    request.once("continue", sendBody);
+    if (request.socket) {
+        onSocket();
+    }
+    else {
+        request.once("socket", onSocket);
+    }
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const responseBodySources = new WeakMap();
+const responseBodyDisposers = new WeakMap();
+const requestCompletions = new WeakMap();
+const responseBodyCompletions = new WeakMap();
+function setRequestCompletion(response, completion) {
+    requestCompletions.set(response, completion);
+    completion
+        .then(() => requestCompletions.get(response) === completion && requestCompletions.delete(response))
+        .catch((error) => {
+        logger$4.warning("Error tracking request completion", error);
+    });
+}
+/**
+ * Returns a promise that resolves when the response's outgoing request has completed.
+ *
+ * @param response - The response whose request completion should be observed.
+ * @returns The request completion promise, if the transport provides one.
+ */
+function getRequestCompletion(response) {
+    return requestCompletions.get(response);
+}
+/**
+ * Returns a promise that resolves when the response body has completed, errored, or been canceled.
+ *
+ * @param response - The response whose body completion should be observed.
+ * @returns The response body completion promise, if the transport provides one.
+ */
+function getResponseBodyCompletion(response) {
+    return responseBodyCompletions.get(response);
+}
+function isNodeResponseBody(value) {
+    return (typeof value === "object" &&
+        value !== null &&
+        "resume" in value &&
+        typeof value.resume === "function");
+}
+function isNodeEventEmitterBody(value) {
+    return ("on" in value &&
+        typeof value.on === "function" &&
+        "once" in value &&
+        typeof value.once === "function" &&
+        "removeListener" in value &&
+        typeof value.removeListener === "function");
+}
+function isBrowserResponseBody(value) {
+    return (typeof value === "object" &&
+        value !== null &&
+        "cancel" in value &&
+        typeof value.cancel === "function");
+}
+function setResponseBodySource(body, source) {
+    if (isNodeResponseBody(body) && isNodeResponseBody(source)) {
+        responseBodySources.set(body, source);
+    }
+}
+function setResponseBodyDisposer(response, dispose) {
+    responseBodyDisposers.set(response, dispose);
+    return () => {
+        if (responseBodyDisposers.get(response) === dispose) {
+            responseBodyDisposers.delete(response);
+        }
+    };
+}
+/**
+ * Destroys a Node stream, or drains it if destruction is unavailable,
+ * and recursively disposes its tracked upstream sources.
+ */
+function disposeNodeResponseBody(readableStream, disposed = new Set()) {
+    // Avoid disposing a stream twice if the source chain contains a cycle.
+    if (disposed.has(readableStream)) {
+        return;
+    }
+    disposed.add(readableStream);
+    const source = responseBodySources.get(readableStream);
+    responseBodySources.delete(readableStream);
+    if (readableStream.closed !== true) {
+        if (readableStream.destroy) {
+            if (isNodeEventEmitterBody(readableStream)) {
+                const onError = (error) => {
+                    logger$4.warning("Error disposing Node stream", error);
+                };
+                const onClose = () => {
+                    readableStream.removeListener("error", onError);
+                };
+                readableStream.on("error", onError);
+                readableStream.once("close", onClose);
+                try {
+                    readableStream.destroy();
+                }
+                catch (error) {
+                    readableStream.removeListener("error", onError);
+                    readableStream.removeListener("close", onClose);
+                    throw error;
+                }
+            }
+            else {
+                readableStream.destroy();
+            }
+        }
+        else {
+            readableStream.resume();
+        }
+    }
+    if (source) {
+        disposeNodeResponseBody(source, disposed);
+    }
+}
+/**
+ * Disposes a raw Node stream and its tracked upstream sources without throwing.
+ *
+ * @param stream - The stream to destroy, or drain if destruction is unavailable.
+ */
+function disposeNodeStream(stream) {
+    try {
+        disposeNodeResponseBody(stream);
+    }
+    catch (error) {
+        logger$4.warning("Error disposing Node stream", error);
+    }
+}
+/**
+ * Releases the body of a response that will not be read, so the underlying connection can be
+ * reused or closed. Handles Node readable streams and browser web streams, and never throws:
+ * disposal failures are logged as warnings.
+ *
+ * @param response - The response whose `readableStreamBody` or `browserStreamBody` should be disposed.
+ */
+async function disposeResponseBody(response) {
+    try {
+        const dispose = responseBodyDisposers.get(response);
+        responseBodyDisposers.delete(response);
+        try {
+            const readableStream = response.readableStreamBody;
+            if (isNodeResponseBody(readableStream)) {
+                disposeNodeStream(readableStream);
+                return;
+            }
+            const browserStream = response.browserStreamBody;
+            if (isBrowserResponseBody(browserStream)) {
+                await browserStream.cancel();
+            }
+        }
+        finally {
+            dispose?.();
+        }
+    }
+    catch (error) {
+        logger$4.warning("Error disposing response body", error);
+    }
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 const DEFAULT_TLS_SETTINGS = {};
 function isReadableStream(body) {
-    return body && typeof body.pipe === "function";
+    return (typeof body === "object" && body !== null && "pipe" in body && typeof body.pipe === "function");
 }
 function isStreamComplete(stream) {
     if (stream.readable === false) {
@@ -44614,8 +45802,16 @@ function isStreamComplete(stream) {
         stream.on("error", handler);
     });
 }
-function isArrayBuffer(body) {
-    return body && typeof body.byteLength === "number";
+function isArrayBuffer$1(body) {
+    return types$1.isArrayBuffer(body) || ArrayBuffer.isView(body);
+}
+function arrayBufferToBuffer(body) {
+    if (Buffer.isBuffer(body)) {
+        return body;
+    }
+    return ArrayBuffer.isView(body)
+        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+        : Buffer.from(body);
 }
 class ReportTransform extends Transform {
     loadedBytes = 0;
@@ -44637,6 +45833,108 @@ class ReportTransform extends Transform {
         this.progressCallback = progressCallback;
     }
 }
+function createRequestLifecycle(request, options, isInsecure, resolve, reject) {
+    let clientRequest;
+    let response;
+    let requestDone = false;
+    let resolveRequestComplete;
+    const requestComplete = new Promise((_resolve) => {
+        resolveRequestComplete = _resolve;
+    });
+    const onComplete = () => {
+        requestDone = true;
+        clientRequest.removeListener("finish", onComplete);
+        clientRequest.removeListener("close", onComplete);
+        resolveRequestComplete();
+    };
+    const onResponse = (incomingResponse) => {
+        response = incomingResponse;
+        resolve({
+            response: incomingResponse,
+            requestComplete,
+            isRequestComplete: () => requestDone,
+            disposeRequest: () => {
+                if (!requestDone) {
+                    clientRequest.destroy();
+                }
+            },
+        });
+    };
+    return {
+        createRequest: (onResponseCallback = onResponse) => {
+            clientRequest = isInsecure
+                ? http$1.request(options, onResponseCallback)
+                : https$1.request(options, onResponseCallback);
+            clientRequest.once("finish", onComplete);
+            clientRequest.once("close", onComplete);
+            return clientRequest;
+        },
+        onResponse,
+        rejectRequest: (error) => {
+            reject(toRequestSendError(error, request));
+        },
+        abortRequest: (req) => {
+            const abortError = new AbortError$1("The operation was aborted. Rejecting from abort signal callback while making request.");
+            response?.destroy(abortError);
+            req.destroy(abortError);
+            reject(abortError);
+        },
+    };
+}
+function toRequestSendError(error, request) {
+    if (isRestError$1(error)) {
+        return error;
+    }
+    const prematureClose = error.code === "ERR_STREAM_PREMATURE_CLOSE";
+    return new RestError$1(prematureClose ? "Request body stream closed before ending" : error.message, {
+        code: prematureClose
+            ? RestError$1.REQUEST_SEND_ERROR
+            : (error.code ?? RestError$1.REQUEST_SEND_ERROR),
+        request,
+    });
+}
+function sendRequestBody(clientRequest, body, request, onError) {
+    if (body && isReadableStream(body)) {
+        pipeUploadStream(body, clientRequest, request, onError);
+    }
+    else if (body) {
+        if (typeof body === "string" || Buffer.isBuffer(body)) {
+            clientRequest.end(body);
+        }
+        else {
+            logger$4.error("Unrecognized body type", body);
+            throw new RestError$1("Unrecognized body type", { request });
+        }
+    }
+    else {
+        clientRequest.end();
+    }
+}
+function prepareRequestBody(request, useExpectContinue) {
+    const requestBody = request.body;
+    const resolvedBody = typeof requestBody === "function" ? requestBody() : requestBody;
+    const body = resolvedBody && isArrayBuffer$1(resolvedBody) ? arrayBufferToBuffer(resolvedBody) : resolvedBody;
+    if (!useExpectContinue && body && !request.headers.has("Content-Length")) {
+        const bodyLength = getBodyLength(body);
+        if (bodyLength !== null) {
+            request.headers.set("Content-Length", bodyLength);
+        }
+    }
+    if (!body || !request.onUploadProgress) {
+        return body;
+    }
+    const uploadReportStream = new ReportTransform(request.onUploadProgress);
+    uploadReportStream.on("error", (e) => {
+        logger$4.error("Error in upload progress", e);
+    });
+    if (isReadableStream(body)) {
+        pipeUploadStream(body, uploadReportStream, request);
+    }
+    else {
+        uploadReportStream.end(body);
+    }
+    return uploadReportStream;
+}
 /**
  * A HttpClient implementation that uses Node's "https" module to send HTTPS requests.
  * @internal
@@ -44649,10 +45947,12 @@ class NodeHttpClient {
      * @param request - The request to be made.
      */
     async sendRequest(request) {
+        const requestBody = request.body;
         const abortController = new AbortController();
         let abortListener;
-        if (request.abortSignal) {
-            if (request.abortSignal.aborted) {
+        const requestAbortSignal = request.abortSignal;
+        if (requestAbortSignal) {
+            if (requestAbortSignal.aborted) {
                 throw new AbortError$1("The operation was aborted. Request has already been canceled.");
             }
             abortListener = (event) => {
@@ -44660,7 +45960,7 @@ class NodeHttpClient {
                     abortController.abort();
                 }
             };
-            request.abortSignal.addEventListener("abort", abortListener);
+            requestAbortSignal.addEventListener("abort", abortListener);
         }
         let timeoutId;
         if (request.timeout > 0) {
@@ -44672,30 +45972,31 @@ class NodeHttpClient {
         }
         const acceptEncoding = request.headers.get("Accept-Encoding");
         const shouldDecompress = acceptEncoding?.includes("gzip") || acceptEncoding?.includes("deflate");
-        let body = typeof request.body === "function" ? request.body() : request.body;
-        if (body && !request.headers.has("Content-Length")) {
-            const bodyLength = getBodyLength(body);
-            if (bodyLength !== null) {
-                request.headers.set("Content-Length", bodyLength);
-            }
-        }
+        // Keep input separate from the prepared upload. Even a direct stream must leave body
+        // undefined until preparation starts, so early rejection does not transfer its ownership.
+        let body;
         let responseStream;
+        let requestComplete = Promise.resolve();
         try {
-            if (body && request.onUploadProgress) {
-                const onUploadProgress = request.onUploadProgress;
-                const uploadReportStream = new ReportTransform(onUploadProgress);
-                uploadReportStream.on("error", (e) => {
-                    logger$4.error("Error in upload progress", e);
-                });
-                if (isReadableStream(body)) {
-                    body.pipe(uploadReportStream);
-                }
-                else {
-                    uploadReportStream.end(body);
-                }
-                body = uploadReportStream;
+            let useExpectContinue = hasExpectContinue(request);
+            const knownBodyLength = useExpectContinue && typeof requestBody !== "function"
+                ? getBodyLength(requestBody ?? null)
+                : null;
+            if (knownBodyLength === 0) {
+                removeExpectContinueHeader(request);
+                useExpectContinue = false;
             }
-            const res = await this.makeRequest(request, abortController, body);
+            if (!useExpectContinue) {
+                body = prepareRequestBody(request, false);
+            }
+            const result = useExpectContinue
+                ? await this.makeRequestWithExpectContinue(request, abortController, () => {
+                    body = prepareRequestBody(request, true);
+                    return body;
+                }, knownBodyLength)
+                : await this.makeRequest(request, abortController, body);
+            requestComplete = result.requestComplete;
+            const res = result.response;
             const headers = getResponseHeaders(res);
             const status = res.statusCode ?? 0;
             const response = {
@@ -44703,23 +46004,34 @@ class NodeHttpClient {
                 headers,
                 request,
             };
+            if (!result.isRequestComplete()) {
+                setRequestCompletion(response, result.requestComplete);
+                const clearDisposer = setResponseBodyDisposer(response, result.disposeRequest);
+                result.requestComplete.then(clearDisposer).catch((error) => {
+                    logger$4.warning("Error disposing request", error);
+                });
+            }
             // Responses to HEAD must not have a body.
             // If they do return a body, that body must be ignored.
-            if (request.method === "HEAD") {
+            const method = typeof request.requestOverrides?.method === "string"
+                ? request.requestOverrides.method.toUpperCase()
+                : request.method;
+            if (method === "HEAD") {
                 // call resume() and not destroy() to avoid closing the socket
                 // and losing keep alive
                 res.resume();
                 return response;
             }
-            responseStream = shouldDecompress ? getDecodedResponseStream(res, headers) : res;
+            responseStream = shouldDecompress
+                ? getDecodedResponseStream(res, headers, abortController.signal)
+                : res;
             const onDownloadProgress = request.onDownloadProgress;
             if (onDownloadProgress) {
                 const downloadReportStream = new ReportTransform(onDownloadProgress);
                 downloadReportStream.on("error", (e) => {
                     logger$4.error("Error in download progress", e);
                 });
-                responseStream.pipe(downloadReportStream);
-                responseStream = downloadReportStream;
+                responseStream = pipeResponseStream(responseStream, downloadReportStream, abortController.signal);
             }
             if (
             // Value of POSITIVE_INFINITY in streamResponseStatusCodes is considered as any status code
@@ -44732,13 +46044,26 @@ class NodeHttpClient {
             }
             return response;
         }
+        catch (error) {
+            // Dispose only the prepared upload. If preparation never ran, body is undefined
+            // and the caller's untouched input stream is left alone.
+            if (isReadableStream(body)) {
+                disposeNodeStream(body);
+            }
+            if (responseStream) {
+                disposeNodeStream(responseStream);
+            }
+            throw error;
+        }
         finally {
             if (timeoutId !== undefined) {
                 clearTimeout(timeoutId);
             }
-            // clean up event listener
-            if (request.abortSignal && abortListener) {
+            // Keep abort forwarding until the outgoing request and response have both completed.
+            if (requestAbortSignal && abortListener) {
                 let uploadStreamDone = Promise.resolve();
+                // Wait only for a prepared upload. If preparation never ran, body is undefined,
+                // so the caller's untouched input stream cannot block abort-listener cleanup.
                 if (isReadableStream(body)) {
                     uploadStreamDone = isStreamComplete(body);
                 }
@@ -44746,11 +46071,11 @@ class NodeHttpClient {
                 if (isReadableStream(responseStream)) {
                     downloadStreamDone = isStreamComplete(responseStream);
                 }
-                Promise.all([uploadStreamDone, downloadStreamDone])
+                Promise.all([requestComplete, uploadStreamDone, downloadStreamDone])
                     .then(() => {
                     // eslint-disable-next-line promise/always-return
                     if (abortListener) {
-                        request.abortSignal?.removeEventListener("abort", abortListener);
+                        requestAbortSignal.removeEventListener("abort", abortListener);
                     }
                 })
                     .catch((e) => {
@@ -44760,53 +46085,54 @@ class NodeHttpClient {
         }
     }
     makeRequest(request, abortController, body) {
+        const { options, isInsecure } = this.getRequestOptions(request);
+        return new Promise((resolve, reject) => {
+            const { createRequest, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve, reject);
+            const req = createRequest();
+            req.once("error", rejectRequest);
+            abortController.signal.addEventListener("abort", () => abortRequest(req));
+            sendRequestBody(req, body, request, rejectRequest);
+        });
+    }
+    makeRequestWithExpectContinue(request, abortController, prepareBody, knownBodyLength) {
+        const { options, isInsecure } = this.getRequestOptions(request);
+        addExpectContinueFraming(options, knownBodyLength);
+        return new Promise((resolve, reject) => {
+            const { createRequest, onResponse, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve, reject);
+            createExpectContinueRequest({
+                abortSignal: abortController.signal,
+                bodyStream: isReadableStream(request.body) ? request.body : undefined,
+                createRequest,
+                onAbort: abortRequest,
+                onError: rejectRequest,
+                onBodyError: reject,
+                onResponse,
+                sendBody: (clientRequest) => {
+                    const body = prepareBody();
+                    sendRequestBody(clientRequest, body, request, rejectRequest);
+                },
+            });
+        });
+    }
+    getRequestOptions(request) {
         const url = new URL(request.url);
         const isInsecure = url.protocol !== "https:";
         if (isInsecure && !request.allowInsecureConnection) {
             throw new Error(`Cannot connect to ${request.url} while allowInsecureConnection is false.`);
         }
         const agent = request.agent ?? this.getOrCreateAgent(request, isInsecure);
-        const options = {
-            agent,
-            hostname: url.hostname,
-            path: `${url.pathname}${url.search}`,
-            port: url.port,
-            method: request.method,
-            headers: request.headers.toJSON({ preserveCase: true }),
-            ...request.requestOverrides,
+        return {
+            isInsecure,
+            options: {
+                agent,
+                hostname: url.hostname,
+                path: `${url.pathname}${url.search}`,
+                port: url.port,
+                method: request.method,
+                headers: request.headers.toJSON({ preserveCase: true }),
+                ...request.requestOverrides,
+            },
         };
-        return new Promise((resolve, reject) => {
-            const req = isInsecure ? http$1.request(options, resolve) : https$1.request(options, resolve);
-            req.once("error", (err) => {
-                reject(new RestError$1(err.message, { code: err.code ?? RestError$1.REQUEST_SEND_ERROR, request }));
-            });
-            abortController.signal.addEventListener("abort", () => {
-                const abortError = new AbortError$1("The operation was aborted. Rejecting from abort signal callback while making request.");
-                req.destroy(abortError);
-                reject(abortError);
-            });
-            if (body && isReadableStream(body)) {
-                body.pipe(req);
-            }
-            else if (body) {
-                if (typeof body === "string" || Buffer.isBuffer(body)) {
-                    req.end(body);
-                }
-                else if (isArrayBuffer(body)) {
-                    req.end(ArrayBuffer.isView(body)
-                        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-                        : Buffer.from(body));
-                }
-                else {
-                    logger$4.error("Unrecognized body type", body);
-                    reject(new RestError$1("Unrecognized body type"));
-                }
-            }
-            else {
-                // streams don't like "undefined" being passed as data
-                req.end();
-            }
-        });
     }
     getOrCreateAgent(request, isInsecure) {
         const disableKeepAlive = request.disableKeepAlive;
@@ -44863,44 +46189,85 @@ function getResponseHeaders(res) {
     }
     return headers;
 }
-function getDecodedResponseStream(stream, headers) {
+function getDecodedResponseStream(stream, headers, abortSignal) {
     const contentEncoding = headers.get("Content-Encoding");
     if (contentEncoding === "gzip") {
-        const unzip = zlib.createGunzip();
-        stream.pipe(unzip);
-        return unzip;
+        return pipeResponseStream(stream, zlib.createGunzip(), abortSignal);
     }
     else if (contentEncoding === "deflate") {
-        const inflate = zlib.createInflate();
-        stream.pipe(inflate);
-        return inflate;
+        return pipeResponseStream(stream, zlib.createInflate(), abortSignal);
     }
     return stream;
+}
+function pipeUploadStream(source, destination, request, onError) {
+    let tearingDown = false;
+    const cleanupFinished = finished(source, { writable: false }, onSourceComplete);
+    function onSourceComplete(error) {
+        cleanupFinished();
+        destination.removeListener("close", onDestinationClose);
+        if (error && !tearingDown) {
+            const requestError = toRequestSendError(error, request);
+            destination.destroy(requestError);
+            onError?.(requestError);
+        }
+    }
+    function onDestinationClose() {
+        // Keep observing the source, but do not forward failures caused by intentional teardown.
+        tearingDown = true;
+        source.unpipe(destination);
+        disposeNodeStream(source);
+    }
+    destination.once("close", onDestinationClose);
+    source.pipe(destination);
+}
+function pipeResponseStream(source, destination, abortSignal) {
+    setResponseBodySource(destination, source);
+    let cleanupSource = () => { };
+    let cleanupDestination = () => { };
+    cleanupSource = finished(source, { writable: false }, (error) => {
+        cleanupSource();
+        if (error) {
+            destination.destroy(abortSignal.aborted ? new AbortError$1() : error);
+        }
+    });
+    cleanupDestination = finished(destination, { writable: false }, () => {
+        cleanupDestination();
+        // Keep the source observer until its own completion, including any queued error.
+        source.unpipe(destination);
+        if (source.readable) {
+            disposeNodeStream(source);
+        }
+    });
+    return source.pipe(destination);
 }
 function streamToText(stream) {
     return new Promise((resolve, reject) => {
         const buffer = [];
-        stream.on("data", (chunk) => {
+        const cleanupFinished = finished(stream, { writable: false }, onComplete);
+        function onData(chunk) {
             if (Buffer.isBuffer(chunk)) {
                 buffer.push(chunk);
             }
             else {
                 buffer.push(Buffer.from(chunk));
             }
-        });
-        stream.on("end", () => {
-            resolve(Buffer.concat(buffer).toString("utf8"));
-        });
-        stream.on("error", (e) => {
-            if (e && e?.name === "AbortError") {
-                reject(e);
+        }
+        function onComplete(error) {
+            cleanupFinished();
+            stream.removeListener("data", onData);
+            if (error?.name === "AbortError") {
+                reject(error);
             }
-            else {
-                reject(new RestError$1(`Error reading response as text: ${e.message}`, {
+            else if (error) {
+                reject(new RestError$1(`Error reading response as text: ${error.message}`, {
                     code: RestError$1.PARSE_ERROR,
                 }));
             }
-        });
+            else {
+                resolve(Buffer.concat(buffer).toString("utf8"));
+            }
+        }
+        stream.on("data", onData);
     });
 }
 /** @internal */
@@ -44914,11 +46281,11 @@ function getBodyLength(body) {
     else if (isReadableStream(body)) {
         return null;
     }
-    else if (isArrayBuffer(body)) {
+    else if (isArrayBuffer$1(body)) {
         return body.byteLength;
     }
     else if (typeof body === "string") {
-        return Buffer.from(body).length;
+        return Buffer.byteLength(body);
     }
     else {
         return null;
@@ -45281,11 +46648,17 @@ function retryPolicy(strategies, options = { maxRetries: DEFAULT_RETRY_POLICY_CO
                     }
                     if (retryAfterInMs || retryAfterInMs === 0) {
                         strategyLogger.info(`Retry ${retryCount}: Retry strategy ${strategy.name} retries after ${retryAfterInMs}`);
+                        if (response) {
+                            await disposeResponseBody(response);
+                        }
                         await delay$2(retryAfterInMs, undefined, { abortSignal: request.abortSignal });
                         continue retryRequest;
                     }
                     if (redirectTo) {
                         strategyLogger.info(`Retry ${retryCount}: Retry strategy ${strategy.name} redirects to ${redirectTo}`);
+                        if (response) {
+                            await disposeResponseBody(response);
+                        }
                         request.url = redirectTo;
                         continue retryRequest;
                     }
@@ -47516,10 +48889,14 @@ async function handleRedirect(next, response, maxRetries, allowCrossOriginRedire
         // redirected GET request if the redirect url is present in the location header
         if (status === 303) {
             request.method = "GET";
-            request.headers.delete("Content-Length");
+            if (request.requestOverrides && "method" in request.requestOverrides) {
+                request.requestOverrides = { ...request.requestOverrides, method: "GET" };
+            }
+            removeRequestBodyHeaders(request);
             delete request.body;
         }
         request.headers.delete("Authorization");
+        await disposeResponseBody(response);
         const res = await next(request);
         return handleRedirect(next, res, maxRetries, allowCrossOriginRedirects, currentRetries + 1);
     }
@@ -47796,7 +49173,7 @@ async function setPlatformSpecificData(map) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-const SDK_VERSION$1 = "1.25.0";
+const SDK_VERSION$1 = "1.25.1";
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -48566,6 +49943,66 @@ function wrapAbortSignalLike(abortSignalLike) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+/**
+ * Runs the cleanup callback associated with the response and its request once they are complete.
+ */
+function cleanupOnRequestResponseCompletion(response, cleanup) {
+    const stream = response?.readableStreamBody;
+    const requestCompletion = response ? getRequestCompletion(response) : undefined;
+    const browserResponseCompletion = response ? getResponseBodyCompletion(response) : undefined;
+    let requestDone = requestCompletion === undefined;
+    let nodeResponseDone = !stream || !stream.readable;
+    let browserResponseDone = browserResponseCompletion === undefined;
+    let cleanedUp = false;
+    const cleanupIfComplete = () => {
+        if (cleanedUp || !requestDone || !nodeResponseDone || !browserResponseDone) {
+            return;
+        }
+        cleanedUp = true;
+        cleanup();
+    };
+    const onResponseComplete = () => {
+        stream?.removeListener("end", onResponseComplete);
+        stream?.removeListener("close", onResponseComplete);
+        stream?.removeListener("error", onResponseComplete);
+        nodeResponseDone = true;
+        try {
+            cleanupIfComplete();
+        }
+        catch (error) {
+            logger$3.warning("Error cleaning up after response stream completion", error);
+        }
+    };
+    if (!nodeResponseDone && stream) {
+        stream.once("end", onResponseComplete);
+        stream.once("close", onResponseComplete);
+        stream.once("error", onResponseComplete);
+    }
+    if (requestCompletion) {
+        requestCompletion
+            .then(() => {
+            requestDone = true;
+            return cleanupIfComplete();
+        })
+            .catch((error) => {
+            logger$3.warning("Error cleaning up after request completion", error);
+        });
+    }
+    if (browserResponseCompletion) {
+        browserResponseCompletion
+            .then(() => {
+            browserResponseDone = true;
+            return cleanupIfComplete();
+        })
+            .catch((error) => {
+            logger$3.warning("Error cleaning up after response body completion", error);
+        });
+    }
+    cleanupIfComplete();
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 const wrapAbortSignalLikePolicyName = "wrapAbortSignalLikePolicy";
 /**
  * Policy that ensure that any AbortSignalLike is wrapped in a native AbortSignal for processing by the pipeline.
@@ -48580,13 +50017,19 @@ function wrapAbortSignalLikePolicy() {
             if (!request.abortSignal) {
                 return next(request);
             }
-            const { abortSignal, cleanup } = wrapAbortSignalLike(request.abortSignal);
+            const originalAbortSignal = request.abortSignal;
+            const { abortSignal, cleanup } = wrapAbortSignalLike(originalAbortSignal);
             request.abortSignal = abortSignal;
+            let response;
             try {
-                return await next(request);
+                response = await next(request);
+                return response;
             }
             finally {
-                cleanup?.();
+                request.abortSignal = originalAbortSignal;
+                if (cleanup) {
+                    cleanupOnRequestResponseCompletion(response, cleanup);
+                }
             }
         },
     };
@@ -48642,15 +50085,21 @@ function createDefaultHttpClient() {
         async sendRequest(request) {
             // we wrap any AbortSignalLike here since the TypeSpec runtime expects a native AbortSignal.
             // 99% of the time, this should be a no-op since a native AbortSignal is passed in.
-            const { abortSignal, cleanup } = request.abortSignal
-                ? wrapAbortSignalLike(request.abortSignal)
+            const originalAbortSignal = request.abortSignal;
+            const { abortSignal, cleanup } = originalAbortSignal
+                ? wrapAbortSignalLike(originalAbortSignal)
                 : {};
+            let response;
             try {
                 request.abortSignal = abortSignal;
-                return await client.sendRequest(request);
+                response = await client.sendRequest(request);
+                return response;
             }
             finally {
-                cleanup?.();
+                request.abortSignal = originalAbortSignal;
+                if (cleanup) {
+                    cleanupOnRequestResponseCompletion(response, cleanup);
+                }
             }
         },
     };
@@ -48982,6 +50431,7 @@ function bearerTokenAuthenticationPolicy(options) {
                     }, parsedClaim);
                     // Send updated request and handle response for RestError
                     if (shouldSendRequest) {
+                        await disposeResponseBody(response);
                         [response, error] = await trySendRequest(request, next);
                     }
                 }
@@ -48996,6 +50446,7 @@ function bearerTokenAuthenticationPolicy(options) {
                     });
                     // Send updated request and handle response for RestError
                     if (shouldSendRequest) {
+                        await disposeResponseBody(response);
                         [response, error] = await trySendRequest(request, next);
                     }
                     // If we get another CAE Claim, we will handle it by default and return whatever value we receive for this
@@ -49019,6 +50470,7 @@ function bearerTokenAuthenticationPolicy(options) {
                             }, parsedClaim);
                             // Send updated request and handle response for RestError
                             if (shouldSendRequest) {
+                                await disposeResponseBody(response);
                                 [response, error] = await trySendRequest(request, next);
                             }
                         }
@@ -49752,7 +51204,12 @@ function serializeDictionaryType(serializer, mapper, object, objectName, isXml, 
     for (const key of Object.keys(object)) {
         const serializedValue = serializer.serialize(valueType, object[key], objectName, options);
         // If the element needs an XML namespace we need to add it within the $ property
-        tempDictionary[key] = getXmlObjectValue(valueType, serializedValue, isXml, options);
+        Object.defineProperty(tempDictionary, key, {
+            value: getXmlObjectValue(valueType, serializedValue, isXml, options),
+            enumerable: true,
+            configurable: true,
+            writable: true,
+        });
     }
     // Add the namespace to the root element if needed
     if (isXml && mapper.xmlNamespace) {
@@ -49951,7 +51408,12 @@ function deserializeCompositeType(serializer, mapper, responseBody, objectName, 
             const dictionary = {};
             for (const headerKey of Object.keys(responseBody)) {
                 if (headerKey.startsWith(headerCollectionPrefix)) {
-                    dictionary[headerKey.substring(headerCollectionPrefix.length)] = serializer.deserialize(propertyMapper.type.value, responseBody[headerKey], propertyObjectName, options);
+                    Object.defineProperty(dictionary, headerKey.substring(headerCollectionPrefix.length), {
+                        value: serializer.deserialize(propertyMapper.type.value, responseBody[headerKey], propertyObjectName, options),
+                        enumerable: true,
+                        configurable: true,
+                        writable: true,
+                    });
                 }
                 handledPropertyNames.push(headerKey);
             }
@@ -50106,7 +51568,12 @@ function deserializeDictionaryType(serializer, mapper, responseBody, objectName,
     if (responseBody) {
         const tempDictionary = {};
         for (const key of Object.keys(responseBody)) {
-            tempDictionary[key] = serializer.deserialize(value, responseBody[key], objectName, options);
+            Object.defineProperty(tempDictionary, key, {
+                value: serializer.deserialize(value, responseBody[key], objectName, options),
+                enumerable: true,
+                configurable: true,
+                writable: true,
+            });
         }
         return tempDictionary;
     }
@@ -52100,9 +53567,9 @@ function readAttributeStr(xmlData, i) {
  * and moving to the next starting position — one full backtrack per
  * position, which is quadratic in the length of the run.
  *
- * A single forward-only scan can never backtrack, so it can't be made slow
- * this way no matter how much whitespace the input contains — it's always
- * proportional to the length of the string, once.
+ * The scan is forward-only: the cursor never moves backwards, so each
+ * character is visited a constant number of times and the cost is linear
+ * in the length of the string.
  *
  * Each returned token mirrors the shape the old regex match array had, so
  * the validation logic below (which reads token[1]..token[6]) didn't need
@@ -52134,8 +53601,7 @@ function scanAttributeTokens(attrStr) {
 
     if (attrStr[i] === '=') {
       // No name before this '=' — not a valid attribute start. Move past
-      // just this one character and try again from the next position.
-      i = tokenStart + 1;
+      i++;
       continue;
     }
 
@@ -53312,6 +54778,13 @@ const nameChar11 =
 //   supplementary code points rather than lone surrogates (which are illegal XML).
 // ---------------------------------------------------------------------------
 
+// XML whitespace production S ::= (#x20 | #x9 | #xD | #xA)+ (same in 1.0 and 1.1).
+// Deliberately NOT JS `\s`: `\s` also matches U+1680 and U+FEFF, which are valid
+// NameChars, so `[NameChar]+(?:\s+[NameChar]+)*` has overlapping quantifiers and
+// backtracks exponentially on a failing match (ReDoS). The separator class must
+// stay disjoint from the NameChar class.
+const XML_WS = '\\x20\\x09\\x0D\\x0A';
+
 const buildRegexes = (startChar, char, flags = '') => {
   const ncStart = startChar.replace(':', '');
   const ncChar = char.replace(':', '');
@@ -53322,7 +54795,7 @@ const buildRegexes = (startChar, char, flags = '') => {
     ncName: new RegExp(`^${ncNamePat}$`, flags),
     qName: new RegExp(`^${ncNamePat}(?::${ncNamePat})?$`, flags),
     nmToken: new RegExp(`^[${char}]+$`, flags),
-    nmTokens: new RegExp(`^[${char}]+(?:\\s+[${char}]+)*$`, flags),
+    nmTokens: new RegExp(`^[${char}]+(?:[${XML_WS}]+[${char}]+)*$`, flags),
   };
 };
 
@@ -53369,7 +54842,7 @@ const getRegexes = (xmlVersion = '1.0', asciiOnly = false) => {
  *   asciiOnly: skip unicode-aware matching, ASCII names only (default false).
  */
 const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
-  getRegexes(xmlVersion, asciiOnly).qName.test(str);
+  typeof str === 'string' && getRegexes(xmlVersion, asciiOnly).qName.test(str);
 
 // ---------------------------------------------------------------------------
 // Memoized validator factory
@@ -53397,6 +54870,9 @@ const qName = (str, { xmlVersion = '1.0', asciiOnly = false } = {}) =>
 
 const PRODUCTIONS = ['name', 'ncName', 'qName', 'nmToken', 'nmTokens'];
 
+// Real tag/attribute vocabularies are short. validate but dont cache
+const MAX_CACHED_LENGTH = 256;
+
 /**
  * Returns a memoized boolean validator function for a single production,
  * with opts fixed at creation time.
@@ -53419,11 +54895,13 @@ const createValidator = (production, { xmlVersion = '1.0', asciiOnly = false, ma
   let cache = new Map();
 
   const validator = (str) => {
+    if (typeof str !== 'string') return false; // never becomes a cache key
+
     const cached = cache.get(str);
     if (cached !== undefined) return cached;
 
     const result = regex.test(str);
-    if (cache.size < maxCacheSize) cache.set(str, result);
+    if (cache.size < maxCacheSize && str.length <= MAX_CACHED_LENGTH) cache.set(str, result);
     return result;
   };
 
@@ -54138,8 +55616,10 @@ function toNumber(str, options = {}) {
         return parse_int(trimmedStr, 2);
     } else if (options.octal && octRegex.test(trimmedStr)) {
         return parse_int(trimmedStr, 8);
-    } else if (!isFinite(trimmedStr)) { //Infinity
-        return handleInfinity(str, Number(trimmedStr), options);
+    } else if (!isFinite(trimmedStr)) { //Infinity or not a number
+        const num = Number(trimmedStr);
+        if (Number.isNaN(num)) return str; //not a number: always the original string
+        return handleInfinity(str, num, options); //only +/-Infinity reaches here
     } else if (trimmedStr.includes('e') || trimmedStr.includes('E')) { //eNotation
         return resolveEnotation(str, trimmedStr, options);
     } else {
@@ -54151,8 +55631,8 @@ function toNumber(str, options = {}) {
             const leadingZeros = match[2];
             let numTrimmedByZeros = trimZeros(match[3]); //complete num without leading zeros
             const decimalAdjacentToLeadingZeros = sign ? // 0., -00., 000.
-                str[leadingZeros.length + 1] === "."
-                : str[leadingZeros.length] === ".";
+                trimmedStr[leadingZeros.length + 1] === "."
+                : trimmedStr[leadingZeros.length] === ".";
 
             //trim ending zeros for floating number
             if (!options.leadingZeros //leading zeros are not allowed
@@ -54200,8 +55680,8 @@ function resolveEnotation(str, trimmedStr, options) {
         const eChar = notation[3].indexOf("e") === -1 ? "E" : "e";
         const leadingZeros = notation[2];
         const eAdjacentToLeadingZeros = sign ? // 0E.
-            str[leadingZeros.length + 1] === eChar
-            : str[leadingZeros.length] === eChar;
+            trimmedStr[leadingZeros.length + 1] === eChar
+            : trimmedStr[leadingZeros.length] === eChar;
 
         if (leadingZeros.length > 1 && eAdjacentToLeadingZeros) return str;
         else if (leadingZeros.length === 1
@@ -54210,8 +55690,7 @@ function resolveEnotation(str, trimmedStr, options) {
         } else if (leadingZeros.length > 0) {
             // Has leading zeros — only accept if leadingZeros option allows it
             if (options.leadingZeros && !eAdjacentToLeadingZeros) {
-                trimmedStr = (notation[1] || "") + notation[3];
-                return Number(trimmedStr);
+                return Number(trimmedStr); // Number() accepts leading zeros; stripping can leave a mantissa-less ".e0"
             } else return str;
         } else {
             // No leading zeros — always valid e-notation, parse it
@@ -56184,6 +57663,55 @@ const SQL_STRICT_EXTRA = [
 const SQL_STRICT_PATTERNS = [...SQL_PATTERNS, ...SQL_STRICT_EXTRA];
 
 /**
+ * Decode the HTML character references that matter for markup-context
+ * detection.
+ *
+ * Browsers decode character references in attribute values before they
+ * interpret a URL, so `javascript&#58;alert(1)` in an href is the
+ * `javascript:` scheme. The HTML/XML/SVG rules match literal characters, so
+ * without this step such payloads slip through.
+ *
+ * Deliberately NOT a full entity decoder. It decodes only:
+ *   - decimal refs  &#58;  &#058;  &#00000058;  &#58   (any leading zeros,
+ *                   trailing ; optional — browsers accept both)
+ *   - hex refs      &#x3a; &#X3A; &#x0000003a; &#x3a   (same)
+ *   - named refs    &colon;  &Tab;  &NewLine;
+ *       Named refs are CASE-SENSITIVE and REQUIRE the trailing ';', exactly
+ *       like a browser (so `&COLON;` and `&colon` are not decoded).
+ *       &Tab; / &NewLine; matter because the URL parser strips tab/newline,
+ *       so `java&Tab;script:` is still a javascript: URL.
+ *
+ * It does NOT decode &amp; (single pass only), so double-encoded text such as
+ * "&amp;lt;script&amp;gt;" stays literal — a browser renders that as text.
+ *
+ * All quantifiers are bounded; no ReDoS risk.
+ *
+ * @param {string} input
+ * @returns {string}
+ */
+const NAMED = Object.freeze({
+  colon: ':',
+  Tab: '\t',
+  NewLine: '\n',
+});
+
+const ENTITY_RE =
+  /&(?:#[xX]0*([0-9a-fA-F]{1,6});?|#0*([0-9]{1,7});?|([a-zA-Z][a-zA-Z0-9]{1,15});)/g;
+
+function decodeEntities(input) {
+  if (input.indexOf('&') === -1) return input;
+
+  return input.replace(ENTITY_RE, (match, hex, dec, name) => {
+    if (name !== undefined) {
+      return Object.prototype.hasOwnProperty.call(NAMED, name) ? NAMED[name] : match;
+    }
+    const cp = hex !== undefined ? parseInt(hex, 16) : parseInt(dec, 10);
+    if (!Number.isFinite(cp) || cp > 0x10ffff) return match;
+    return String.fromCodePoint(cp);
+  });
+}
+
+/**
  * is-unsafe v2
  *
  * Zero-dependency, DOM-free, pure predicate for detecting unsafe strings
@@ -56205,6 +57733,12 @@ const SQL_STRICT_PATTERNS = [...SQL_PATTERNS, ...SQL_STRICT_EXTRA];
 HTML_PATTERNS.label       = 'HTML';
 XML_PATTERNS.label        = 'XML';
 SVG_PATTERNS.label        = 'SVG';
+
+// Markup contexts: also test an entity-decoded copy (see util/decode-entities.js).
+// Non-markup contexts (SQL, SHELL, LOG, …) are matched byte-for-byte as supplied.
+HTML_PATTERNS.decodeEntities = true;
+XML_PATTERNS.decodeEntities  = true;
+SVG_PATTERNS.decodeEntities  = true;
 SQL_PATTERNS.label        = 'SQL';
 SQL_STRICT_PATTERNS.label = 'SQL-STRICT';
 SHELL_PATTERNS.label      = 'SHELL';
@@ -56288,6 +57822,20 @@ function normalise(context) {
 }
 
 /**
+ * For markup contexts, return an entity-decoded copy of `value` to test
+ * alongside the raw input, or null when there is nothing extra to test.
+ *
+ * @param {string} value
+ * @param {Rule[]} list
+ * @returns {string|null}
+ */
+function decodedCopy(value, list) {
+  if (!list.decodeEntities) return null;
+  const decoded = decodeEntities(value);
+  return decoded === value ? null : decoded;
+}
+
+/**
  * Test value against a single PatternList. Returns the first MatchResult or null.
  *
  * @param {string} value
@@ -56296,8 +57844,9 @@ function normalise(context) {
  */
 function matchList(value, list) {
   const label = list.label ?? 'CUSTOM';
+  const decoded = decodedCopy(value, list);
   for (const rule of list) {
-    if (rule.pattern.test(value)) {
+    if (rule.pattern.test(value) || (decoded !== null && rule.pattern.test(decoded))) {
       return { context: label, id: rule.id, description: rule.description, pattern: rule.pattern };
     }
   }
@@ -56522,7 +58071,14 @@ function resolveNameSpace(tagname) {
 
 //TODO: change regex to capture NS
 //const attrsRegx = new RegExp("([\\w\\-\\.\\:]+)\\s*=\\s*(['\"])((.|\n)*?)\\2","gm");
-const attrsRegx = new RegExp('([^\\s=]+)\\s*(=\\s*([\'"])([\\s\\S]*?)\\3)?', 'gm');
+// The value is matched with a negated class per quote type rather than a lazy `[\s\S]*?` up to a
+// backreference, which is much slower on long values (SVG paths, data URIs)
+const attrsRegx = /([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm;
+
+// value inside double quotes, or inside single quotes, or undefined when there is no value
+function attrValue(match) {
+  return match[3] !== undefined ? match[3] : match[4];
+}
 
 function buildAttributesMap(attrStr, jPath, tagName, force = false) {
   const options = this.options;
@@ -56542,7 +58098,7 @@ function buildAttributesMap(attrStr, jPath, tagName, force = false) {
 
     for (let i = 0; i < len; i++) {
       const attrName = this.resolveNameSpace(matches[i][1]);
-      const oldVal = matches[i][4];
+      const oldVal = attrValue(matches[i]);
 
       if (attrName.length && oldVal !== undefined) {
         let val = oldVal;
@@ -56578,7 +58134,7 @@ function buildAttributesMap(attrStr, jPath, tagName, force = false) {
         }
         aName = sanitizeName(aName, options);
 
-        if (matches[i][4] !== undefined) {
+        if (attrValue(matches[i]) !== undefined) {
           // Reuse already-processed value — no double entity replacement
           const oldVal = processedVals[i];
 
@@ -56609,7 +58165,15 @@ function buildAttributesMap(attrStr, jPath, tagName, force = false) {
   }
 }
 const parseXml = function (xmlData) {
-  xmlData = xmlData.replace(/\r\n?/g, "\n"); //TODO: remove this line
+  const options = this.options;
+  const crlfPositions = options.captureMetaData ? [] : undefined;
+  xmlData = xmlData.replace(/\r\n?/g, options.captureMetaData ? (newline, index) => {
+    if (newline.length === 2) {
+      // Store the position after earlier CRLF pairs have been normalized.
+      crlfPositions.push(index - crlfPositions.length);
+    }
+    return "\n";
+  } : "\n");
   const xmlObj = new XmlNode('!xml');
   let currentNode = xmlObj;
   let textData = "";
@@ -56622,7 +58186,6 @@ const parseXml = function (xmlData) {
   this.entityExpansionCount = 0;
   this.currentExpandedLength = 0;
   this.doctypefound = false;
-  const options = this.options;
   const docTypeReader = new DocTypeReader(options.processEntities);
   const xmlLen = xmlData.length;
   for (let i = 0; i < xmlLen; i++) {//for each char in XML data
@@ -56666,7 +58229,7 @@ const parseXml = function (xmlData) {
         currentNode = this.tagsNodeStack.pop() || xmlObj;//avoid recursion, set the parent tag scope
 
         if (options.captureMetaData && currentNode) {
-          currentNode.addEndIndex(closeIndex + 1);
+          currentNode.addEndIndex(getOriginalIndex(closeIndex + 1, crlfPositions));
         }
         textData = "";
         i = closeIndex;
@@ -56690,11 +58253,12 @@ const parseXml = function (xmlData) {
           if (tagData.tagName !== tagData.tagExp && tagData.attrExpPresent && options.ignoreAttributes !== true) {
             childNode[":@"] = attsMap;
           }
-          this.addChild(currentNode, childNode, this.readonlyMatcher, i);
+          const startIndex = options.captureMetaData ? getOriginalIndex(i, crlfPositions) : i;
+          this.addChild(currentNode, childNode, this.readonlyMatcher, startIndex);
 
           if (options.captureMetaData) {
             // closeIndex points at '?' of the closing '?>'
-            currentNode.addEndIndex(tagData.closeIndex + 2);
+            currentNode.addEndIndex(getOriginalIndex(tagData.closeIndex + 2, crlfPositions));
           }
         }
 
@@ -56825,7 +58389,7 @@ const parseXml = function (xmlData) {
           this.isCurrentNodeStopNode = this.isItStopNode();
         }
 
-        const startIndex = i;
+        const startIndex = options.captureMetaData ? getOriginalIndex(i, crlfPositions) : i;
         if (this.isCurrentNodeStopNode) {
           let tagContent = "";
 
@@ -56861,7 +58425,7 @@ const parseXml = function (xmlData) {
           this.addChild(currentNode, childNode, this.readonlyMatcher, startIndex);
 
           if (options.captureMetaData) {
-            currentNode.addEndIndex(i + 1);
+            currentNode.addEndIndex(getOriginalIndex(i + 1, crlfPositions));
           }
         } else {
           //selfClosing tag
@@ -56875,7 +58439,7 @@ const parseXml = function (xmlData) {
             this.addChild(currentNode, childNode, this.readonlyMatcher, startIndex);
 
             if (options.captureMetaData) {
-              currentNode.addEndIndex(closeIndex + 1);
+              currentNode.addEndIndex(getOriginalIndex(closeIndex + 1, crlfPositions));
             }
             this.matcher.pop(); // Pop self-closing tag
             this.isCurrentNodeStopNode = false; // Reset flag
@@ -56888,7 +58452,7 @@ const parseXml = function (xmlData) {
             this.addChild(currentNode, childNode, this.readonlyMatcher, startIndex);
 
             if (options.captureMetaData) {
-              currentNode.addEndIndex(result.closeIndex + 1);
+              currentNode.addEndIndex(getOriginalIndex(result.closeIndex + 1, crlfPositions));
             }
             this.matcher.pop(); // Pop unpaired tag
             this.isCurrentNodeStopNode = false; // Reset flag
@@ -56920,6 +58484,17 @@ const parseXml = function (xmlData) {
   }
   return xmlObj.child;
 };
+
+function getOriginalIndex(index, crlfPositions) {
+  let low = 0;
+  let high = crlfPositions.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (crlfPositions[middle] < index) low = middle + 1;
+    else high = middle;
+  }
+  return index + low;
+}
 
 function addChild(currentNode, childNode, matcher, startIndex) {
   // unset startIndex if not requested
@@ -57009,7 +58584,6 @@ function isItStopNode() {
 function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
   //TODO: ignore boolean attributes in tag expression
   //TODO: if ignore attributes, dont read full attribute expression but the end. But read for xml declaration
-  let attrBoundary = 0;
   const len = xmlData.length;
   const closeCode0 = closingChar.charCodeAt(0);
   const closeCode1 = closingChar.length > 1 ? closingChar.charCodeAt(1) : -1;
@@ -57020,10 +58594,10 @@ function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
   for (let index = i; index < len; index++) {
     const code = xmlData.charCodeAt(index);
 
-    if (attrBoundary) {
-      if (code === attrBoundary) attrBoundary = 0;
-    } else if (code === 34 || code === 39) { // " or '
-      attrBoundary = code;
+    if (code === 34 || code === 39) { // " or '
+      // Skip the quoted value in one step: nothing inside it can close the tag
+      index = xmlData.indexOf(xmlData[index], index + 1);
+      if (index === -1) return;
     } else if (code === closeCode0) {
       if (closeCode1 !== -1) {
         if (xmlData.charCodeAt(index + 1) === closeCode1) {
@@ -57034,7 +58608,7 @@ function tagExpWithClosingIndex(xmlData, i, closingChar = ">") {
         result += xmlData.substring(segmentStart, index);
         return { data: result, index };
       }
-    } else if (code === 9 && !attrBoundary) { // \t - only replace with space outside attribute values
+    } else if (code === 9) { // \t - only replace with space outside attribute values
       // Flush accumulated segment, add space, start new segment
       result += xmlData.substring(segmentStart, index) + ' ';
       segmentStart = index + 1;
@@ -57097,6 +58671,8 @@ function readStopNodeData(xmlData, tagName, i) {
   const startIndex = i;
   // Starting at 1 since we already have an open tag
   let openTagCount = 1;
+  let lenient = false; // set once a quote-aware tag scan fails
+  let nextGt = -1; // cached index of the next '>'
 
   const xmllen = xmlData.length;
   for (; i < xmllen; i++) {
@@ -57128,14 +58704,29 @@ function readStopNodeData(xmlData, tagName, i) {
         const closeIndex = findClosingIndex(xmlData, "]]>", i, "StopNode is not closed.") - 2;
         i = closeIndex;
       } else {
-        const tagData = readTagExp(xmlData, i, false);
+        const tagData = lenient ? undefined : readTagExp(xmlData, i, false);
 
         if (tagData) {
-          const openTagName = tagData && tagData.tagName;
+          const openTagName = tagData.tagName;
           if (openTagName === tagName && tagData.tagExp[tagData.tagExp.length - 1] !== "/") {
             openTagCount++;
           }
           i = tagData.closeIndex;
+        } else {
+          // no closing '>'. use lenient approach to find '<' instead of readTagExp, to avoid repeated rescans.
+          lenient = true;
+          if (nextGt < i) {
+            nextGt = xmlData.indexOf(">", i);
+            if (nextGt === -1) return; // no '>' left, so no closing tag can follow
+          }
+          const nextLt = xmlData.indexOf("<", i + 1);
+          if (nextLt === -1 || nextLt > nextGt) { // looks like a real tag
+            const exp = xmlData.substring(i + 1, nextGt);
+            const sep = exp.search(/\s/);
+            const name = sep === -1 ? exp : exp.substring(0, sep);
+            if (name === tagName && exp[exp.length - 1] !== "/") openTagCount++;
+            i = nextGt;
+          } // else: treat this '<' as plain text
         }
       }
     }
@@ -57449,6 +59040,37 @@ function escapeAttribute(val) {
   return valToStr(val).replace(/"/g, '&quot;').replace(/'/g, '&apos;')
 }
 
+/**
+ * Resolve a tag or attribute name through sanitizeName if configured.
+ * Validation via xml-naming's qName is performed first; the sanitizeName
+ * callback is invoked only when the name is invalid. If sanitizeName is
+ * false (default), no validation occurs and the name is used as-is.
+ *
+ * @param {string}  name        - raw name from the JS object
+ * @param {boolean} isAttribute - true when resolving an attribute name
+ * @param {object}  options
+ * @param {Matcher} matcher     - current matcher state (readonly from callback perspective)
+ * @param {function} qNameValidator - function to validate tag names
+ */
+
+function resolveName(name, isAttribute, options, matcher, validator) {
+  if (!options.sanitizeName) return name;
+
+  // Processing-instruction names: validate the part after the leading "?"
+  const isPI = !isAttribute && name[0] === '?';
+  const bare = isPI ? name.slice(1) : name;
+
+  if (validator(bare)) return name;
+
+  const result = options.sanitizeName(bare, { isAttribute, matcher: matcher.readOnly() });
+
+  // Never trust the callback's output
+  if (typeof result !== 'string' || !validator(result)) {
+    throw new Error(`sanitizeName returned an invalid XML name for "${bare}"`);
+  }
+  return isPI ? '?' + result : result;
+}
+
 const EOL = "\n";
 
 /**
@@ -57471,24 +59093,6 @@ function detectXmlVersionFromArray(jArray, options) {
         }
     }
     return '1.0';
-}
-
-/**
- * Resolve a tag or attribute name through sanitizeName if configured.
- * Validation via xml-naming's qName is performed first; the sanitizeName
- * callback is invoked only when the name is invalid. If sanitizeName is
- * false (default), no validation occurs and the name is used as-is.
- *
- * @param {string}  name        - raw name from the JS object
- * @param {boolean} isAttribute - true when resolving an attribute name
- * @param {object}  options
- * @param {Matcher} matcher     - current matcher state (readonly from callback perspective)
- * @param {function} qNameValidator - function to validate tag names
- */
-function resolveTagName$1(name, isAttribute, options, matcher, qNameValidator) {
-    if (!options.sanitizeName) return name;
-    if (qNameValidator(name)) return name;
-    return options.sanitizeName(name, { isAttribute, matcher: matcher.readOnly() });
 }
 
 /**
@@ -57551,13 +59155,13 @@ function arrToStr(arr, options, indentation, matcher, stopNodeExpressions, qName
         // are not user-supplied XML element names.
         const isSpecialName = rawTagName === options.textNodeName
             || rawTagName === options.cdataPropName
-            || rawTagName === options.commentPropName
-            || rawTagName[0] === '?';
+            || rawTagName === options.commentPropName;
+        //|| rawTagName[0] === '?';
 
         // Resolve tag name (may transform it; may throw for invalid names)
         const tagName = isSpecialName
             ? rawTagName
-            : resolveTagName$1(rawTagName, false, options, matcher, qNameValidator);
+            : resolveName(rawTagName, false, options, matcher, qNameValidator);
 
         // Extract attributes from ":@" property
         const attrValues = extractAttributeValues(tagObj[":@"], options);
@@ -57622,7 +59226,7 @@ function arrToStr(arr, options, indentation, matcher, stopNodeExpressions, qName
         // If this is a stopNode, get raw content without processing
         let tagValue;
         if (isStopNode) {
-            tagValue = getRawContent(tagObj[rawTagName], options);
+            tagValue = getRawContent(tagObj[rawTagName], options, matcher.getDepth());
         } else {
             tagValue = arrToStr(tagObj[rawTagName], options, newIdentation, matcher, stopNodeExpressions, qNameValidator);
         }
@@ -57679,7 +59283,10 @@ function extractAttributeValues(attrMap, options) {
  * Extract raw content from a stopNode without any processing
  * This preserves the content exactly as-is, including special characters
  */
-function getRawContent(arr, options) {
+function getRawContent(arr, options, depth = 0) {
+    if (options.maxNestedTags && depth > options.maxNestedTags) {
+        throw new Error("Maximum nested tags exceeded");
+    }
     if (!Array.isArray(arr)) {
         // Non-array values return as-is
         if (arr !== undefined && arr !== null) {
@@ -57708,7 +59315,7 @@ function getRawContent(arr, options) {
         } else if (tagName) {
             // Nested tags within stopNode — no sanitizeName, content is raw
             const attStr = attr_to_str_raw(item[":@"], options);
-            const nestedContent = getRawContent(item[tagName], options);
+            const nestedContent = getRawContent(item[tagName], options, depth + 1);
 
             if (!nestedContent || nestedContent.length === 0) {
                 content += `<${tagName}${attStr}/>`;
@@ -57763,7 +59370,7 @@ function attr_to_str(attrMap, options, isStopNode, matcher, qNameValidator) {
             const cleanAttrName = attr.substr(options.attributeNamePrefix.length);
             const resolvedAttrName = isStopNode
                 ? cleanAttrName  // stopNodes are raw — skip sanitizeName for attr names too
-                : resolveTagName$1(cleanAttrName, true, options, matcher, qNameValidator);
+                : resolveName(cleanAttrName, true, options, matcher, qNameValidator);
 
             let attrVal;
             if (isStopNode) {
@@ -57939,24 +59546,6 @@ function detectXmlVersionFromObj(jObj, options) {
   return '1.0';
 }
 
-/**
- * Resolve a tag or attribute name through sanitizeName if configured.
- * Validation via xml-naming's qName is performed first; the sanitizeName
- * callback is invoked only when the name is invalid. If sanitizeName is
- * false (default), no validation occurs and the name is used as-is.
- *
- * @param {string}  name        - raw name from the JS object
- * @param {boolean} isAttribute - true when resolving an attribute name
- * @param {object}  options
- * @param {Matcher} matcher     - current matcher state (readonly from callback perspective)
- * @param {function} qNameValidator - function to validate tag names
- */
-function resolveTagName(name, isAttribute, options, matcher, qNameValidator) {
-  if (!options.sanitizeName) return name;
-  if (qNameValidator(name)) return name;
-  return options.sanitizeName(name, { isAttribute, matcher: matcher.readOnly() });
-}
-
 Builder.prototype.build = function (jObj) {
   if (this.options.preserveOrder) {
     return toXml(jObj, this.options);
@@ -57997,12 +59586,12 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
       || key === this.options.cdataPropName
       || key === this.options.commentPropName
       || (this.options.attributesGroupName && key === this.options.attributesGroupName)
-      || this.isAttribute(key)
-      || key[0] === '?';
+      || this.isAttribute(key);
+    //|| key[0] === '?';
 
     const resolvedKey = isSpecialKey
       ? key
-      : resolveTagName(key, false, this.options, matcher, qNameValidator);
+      : resolveName(key, false, this.options, matcher, qNameValidator);
 
     if (typeof jObj[key] === 'undefined') {
       // supress undefined node only if it is not an attribute
@@ -58027,7 +59616,7 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
       const attr = this.isAttribute(key);
       if (attr && !this.ignoreAttributesFn(attr, jPath)) {
         // Resolve the attribute name through sanitizeName
-        const resolvedAttr = resolveTagName(attr, true, this.options, matcher, qNameValidator);
+        const resolvedAttr = resolveName(attr, true, this.options, matcher, qNameValidator);
         attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(jObj[key]), isCurrentStopNode);
       } else if (!attr) {
         //tag value
@@ -58115,7 +59704,7 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
         const L = Ks.length;
         for (let j = 0; j < L; j++) {
           // Resolve attribute names inside attributesGroupName
-          const resolvedAttr = resolveTagName(Ks[j], true, this.options, matcher, qNameValidator);
+          const resolvedAttr = resolveName(Ks[j], true, this.options, matcher, qNameValidator);
           attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(jObj[key][Ks[j]]), isCurrentStopNode);
         }
       } else {
@@ -58148,7 +59737,7 @@ function processTextOrObjNode(object, key, level, matcher, qNameValidator) {
 
   if (isStopNode) {
     // For stopNodes, build raw content without entity encoding
-    const rawContent = this.buildRawContent(object);
+    const rawContent = this.buildRawContent(object, matcher.getDepth());
     const attrStr = this.buildAttributesForStopNode(object);
     matcher.pop();
     return this.buildObjectNode(rawContent, key, attrStr, level);
@@ -58204,7 +59793,10 @@ Builder.prototype.extractAttributes = function (obj) {
 };
 
 // Build raw content for stopNode without entity encoding
-Builder.prototype.buildRawContent = function (obj) {
+Builder.prototype.buildRawContent = function (obj, depth = 0) {
+  if (this.options.maxNestedTags && depth >= this.options.maxNestedTags) {
+    throw new Error("Maximum nested tags exceeded");
+  }
   if (typeof obj === 'string') {
     return obj; // Already a string, return as-is
   }
@@ -58238,7 +59830,7 @@ Builder.prototype.buildRawContent = function (obj) {
         if (typeof item === 'string' || typeof item === 'number') {
           content += `<${key}>${item}</${key}>`;
         } else if (typeof item === 'object' && item !== null) {
-          const nestedContent = this.buildRawContent(item);
+          const nestedContent = this.buildRawContent(item, depth + 1);
           const nestedAttrs = this.buildAttributesForStopNode(item);
           if (nestedContent === '') {
             content += `<${key}${nestedAttrs}/>`;
@@ -58249,7 +59841,7 @@ Builder.prototype.buildRawContent = function (obj) {
       }
     } else if (typeof value === 'object' && value !== null) {
       // Nested object
-      const nestedContent = this.buildRawContent(value);
+      const nestedContent = this.buildRawContent(value, depth + 1);
       const nestedAttrs = this.buildAttributesForStopNode(value);
       if (nestedContent === '') {
         content += `<${key}${nestedAttrs}/>`;
@@ -73334,7 +74926,7 @@ const versionId = {
         },
     },
 };
-const range$1 = {
+const range$2 = {
     parameterPath: ["options", "range"],
     mapper: {
         serializedName: "x-ms-range",
@@ -75817,7 +77409,7 @@ const downloadOperationSpec = {
         leaseId,
         ifModifiedSince,
         ifUnmodifiedSince,
-        range$1,
+        range$2,
         rangeGetContentMD5,
         rangeGetContentCRC64,
         structuredBodyType,
@@ -76759,7 +78351,7 @@ const uploadPagesOperationSpec = {
         leaseId,
         ifModifiedSince,
         ifUnmodifiedSince,
-        range$1,
+        range$2,
         structuredBodyType,
         encryptionKey,
         encryptionKeySha256,
@@ -76805,7 +78397,7 @@ const clearPagesOperationSpec = {
         leaseId,
         ifModifiedSince,
         ifUnmodifiedSince,
-        range$1,
+        range$2,
         encryptionKey,
         encryptionKeySha256,
         encryptionAlgorithm,
@@ -76900,7 +78492,7 @@ const getPageRangesOperationSpec = {
         leaseId,
         ifModifiedSince,
         ifUnmodifiedSince,
-        range$1,
+        range$2,
         ifMatch,
         ifNoneMatch,
         ifTags,
@@ -76937,7 +78529,7 @@ const getPageRangesDiffOperationSpec = {
         leaseId,
         ifModifiedSince,
         ifUnmodifiedSince,
-        range$1,
+        range$2,
         ifMatch,
         ifNoneMatch,
         ifTags,
@@ -85907,11 +87499,11 @@ function requireBraceExpansion$1 () {
 
 	braceExpansion$1 = expandTop;
 
-	var escSlash = '\0SLASH'+Math.random()+'\0';
-	var escOpen = '\0OPEN'+Math.random()+'\0';
-	var escClose = '\0CLOSE'+Math.random()+'\0';
-	var escComma = '\0COMMA'+Math.random()+'\0';
-	var escPeriod = '\0PERIOD'+Math.random()+'\0';
+	var escSlash = '\0SLASH' + Math.random().toFixed(16) + '\0';
+	var escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
+	var escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
+	var escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
+	var escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
 
 	var EXPANSION_MAX = 100000;
 
@@ -85947,28 +87539,56 @@ function requireBraceExpansion$1 () {
 	// times the scan may restart. Real `{a},b}` input needs a handful.
 	var EXPANSION_MAX_REWRITES = 1000;
 
+	// `EXPANSION_MAX_STEPS` bounds the work one `expandTop` call does, which `max`,
+	// `maxLength` and `maxDepth` don't: nested sets are rescanned at every level
+	// and chained groups each rebuild up to `max` results, so 2KB of input could
+	// block the event loop for over 30 seconds. Each character scanned, result
+	// built and sequence value generated is a step, and each `expand` call costs
+	// `CALL_STEPS` more. Past the budget, the set being expanded and everything
+	// after it stay literal. A glob needs a few hundred steps, and nesting all the
+	// way to `EXPANSION_MAX_DEPTH` about 4M.
+	var EXPANSION_MAX_STEPS = 20000000;
+
+	// What one `expand` call costs on top of what it scans and builds. Setting
+	// one up takes about as long as scanning 16 characters, and a set whose
+	// results are wrapped to be expanded again makes one call per result, each
+	// scanning and building next to nothing: 64KB of
+	// `('{{' + ','.repeat(316) + '}{' + ','.repeat(316) + '}}').repeat(n)` made
+	// 4M such calls, which spent the budget three times as slowly as anything
+	// else.
+	var CALL_STEPS = 16;
+
 	function numeric(str) {
-	  return parseInt(str, 10) == str
-	    ? parseInt(str, 10)
-	    : str.charCodeAt(0);
+	  return parseInt(str, 10) == str ? parseInt(str, 10) : str.charCodeAt(0)
 	}
 
 	function escapeBraces(str) {
-	  return str.split('\\\\').join(escSlash)
-	            .split('\\{').join(escOpen)
-	            .split('\\}').join(escClose)
-	            .split('\\,').join(escComma)
-	            .split('\\.').join(escPeriod);
+	  return str
+	    .split('\\\\')
+	    .join(escSlash)
+	    .split('\\{')
+	    .join(escOpen)
+	    .split('\\}')
+	    .join(escClose)
+	    .split('\\,')
+	    .join(escComma)
+	    .split('\\.')
+	    .join(escPeriod)
 	}
 
 	function unescapeBraces(str) {
-	  return str.split(escSlash).join('\\')
-	            .split(escOpen).join('{')
-	            .split(escClose).join('}')
-	            .split(escComma).join(',')
-	            .split(escPeriod).join('.');
+	  return str
+	    .split(escSlash)
+	    .join('\\')
+	    .split(escOpen)
+	    .join('{')
+	    .split(escClose)
+	    .join('}')
+	    .split(escComma)
+	    .join(',')
+	    .split(escPeriod)
+	    .join('.')
 	}
-
 
 	// Like `target.push(...items)` but doesn't overflow the stack
 	function pushAll(target, items) {
@@ -85977,10 +87597,96 @@ function requireBraceExpansion$1 () {
 	  }
 	}
 
+	// `budget` is `{ remaining }`, one counter shared by every level and group of
+	// an `expandTop` call, so the bound holds for the call as a whole.
+	//
+	// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
+	// and charged for the characters it walks: up to the group's `}`, or the
+	// whole string when there is no match or unmatched `{` come first, which
+	// `unmatched` then flags for masking. Once a call overdraws the budget, it
+	// and every later one return undefined, so the rest stays literal.
+	function balancedWithBudget(str, masked, budget) {
+	  if (budget.remaining < 0) {
+	    return undefined
+	  }
+	  var r = balanced.range('{', '}', masked);
+	  var unmatched = r !== undefined && masked.indexOf('{') < r[0];
+	  budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
+	  if (!r || budget.remaining < 0) {
+	    return undefined
+	  }
+	  return {
+	    end: r[1],
+	    pre: str.slice(0, r[0]),
+	    body: str.slice(r[0] + 1, r[1]),
+	    post: str.slice(r[1] + 1),
+	    unmatched: unmatched,
+	  }
+	}
+
+	// `masked` with every `{` that has no matching `}` swapped for a `\0`, which
+	// keeps the length, so a scan of it still lines up with the string it was
+	// made from. Such a `{` is literal either way, but `balanced` only learns that
+	// one is unmatched by reading to the end of the string, so with one at the
+	// head of every group (`'{a,{b,c}'.repeat(n)`) each scan read the rest of the
+	// input. That was quadratic, and once the step budget charged for it, it ran
+	// out partway through and left the rest literal. A scan of the masked copy
+	// stops at the group's `}`. It is one pass, charged as such.
+	function maskUnmatchedOpens(masked, budget) {
+	  budget.remaining -= masked.length;
+	  var open = [];
+	  for (var i = 0; i < masked.length; i++) {
+	    var c = masked.charCodeAt(i);
+	    if (c === 0x7b) {
+	      open.push(i);
+	    } else if (c === 0x7d && open.length) {
+	      open.pop();
+	    }
+	  }
+	  var out = '';
+	  var last = 0;
+	  for (var j = 0; j < open.length; j++) {
+	    out += masked.slice(last, open[j]) + '\0';
+	    last = open[j] + 1;
+	  }
+	  return out + masked.slice(last)
+	}
+
+	// Whether `str` has a `,` not followed by another `,`, with a `}` after it on
+	// the same line - what `/,(?!,).*\}/.test(str)` asks, answered in one pass from
+	// the end. The regex tries every `,` and backtracks through the rest of its
+	// line from each, which is quadratic, and the `{a},b}` rewrite asks again on
+	// every pass. Like a scan, it is charged for the whole string and refused if
+	// that overdraws the budget.
+	function commaSetFollows(str, budget) {
+	  budget.remaining -= str.length;
+	  if (budget.remaining < 0) {
+	    return false
+	  }
+	  // Whether a `}` follows the current position before the line ends
+	  var close = false;
+	  for (var i = str.length - 1; i >= 0; i--) {
+	    var c = str.charCodeAt(i);
+	    if (c === 0x7d) {
+	      close = true;
+	    } else if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+	      // A line terminator, which `.` does not match
+	      close = false;
+	    } else if (c === 0x2c && close && str.charCodeAt(i + 1) !== 0x2c) {
+	      return true
+	    }
+	  }
+	  return false
+	}
+
 	// Basically just str.split(","), but handling cases
 	// where we have nested braced sections, which should be
 	// treated as individual members, like {a,{b,c},d}
-	function parseCommaParts(str) {
+	//
+	// Returns `undefined` if the step budget runs out before the whole set is
+	// split, since splitting what is left on every comma would tear apart the
+	// nested sets it still holds.
+	function parseCommaParts(str, budget) {
 	  var parts = [];
 
 	  // Walk the brace groups iteratively. Recursing on `post` once per group let a
@@ -85992,13 +87698,18 @@ function requireBraceExpansion$1 () {
 	  var carry = '';
 
 	  for (;;) {
-	    var m = balanced('{', '}', str);
+	    // A set's body holds no unmatched `{`, so there is nothing to mask.
+	    var m = balancedWithBudget(str, str, budget);
+
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
 
 	    if (!m) {
 	      var tail = str.split(',');
 	      tail[0] = carry + tail[0];
 	      pushAll(parts, tail);
-	      return parts;
+	      return parts
 	    }
 
 	    var pre = m.pre;
@@ -86007,11 +87718,11 @@ function requireBraceExpansion$1 () {
 	    var p = pre.split(',');
 
 	    p[0] = carry + p[0];
-	    p[p.length-1] += '{' + body + '}';
+	    p[p.length - 1] += '{' + body + '}';
 
 	    if (!post.length) {
 	      pushAll(parts, p);
-	      return parts;
+	      return parts
 	    }
 
 	    carry = p.pop();
@@ -86020,15 +87731,24 @@ function requireBraceExpansion$1 () {
 	  }
 	}
 
+	// An option that is left out or null, or that is NaN, gets its default. Every
+	// comparison against NaN is false, so a NaN bound would never be reached:
+	// `{ maxSteps: NaN }` let 15KB of input block the event loop for 16 seconds,
+	// and `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
+	// `Infinity` to lift a bound.
+	function bound(value, fallback) {
+	  return value == null || isNaN(value) ? fallback : value
+	}
+
 	function expandTop(str, options) {
-	  if (!str)
-	    return [];
+	  if (!str) return []
 
 	  options = options || {};
-	  var max = options.max == null ? EXPANSION_MAX : options.max;
-	  var maxLength = options.maxLength == null ? EXPANSION_MAX_LENGTH : options.maxLength;
-	  var maxDepth = options.maxDepth == null ? EXPANSION_MAX_DEPTH : options.maxDepth;
-	  var maxRewrites = options.maxRewrites == null ? EXPANSION_MAX_REWRITES : options.maxRewrites;
+	  var max = bound(options.max, EXPANSION_MAX);
+	  var maxLength = bound(options.maxLength, EXPANSION_MAX_LENGTH);
+	  var maxDepth = bound(options.maxDepth, EXPANSION_MAX_DEPTH);
+	  var maxRewrites = bound(options.maxRewrites, EXPANSION_MAX_REWRITES);
+	  var maxSteps = bound(options.maxSteps, EXPANSION_MAX_STEPS);
 
 	  // I don't know why Bash 4.3 does this, but it does.
 	  // Anything starting with {} will have the first two bytes preserved
@@ -86040,61 +87760,69 @@ function requireBraceExpansion$1 () {
 	    str = '\\{\\}' + str.substr(2);
 	  }
 
-	  return expand(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, true).map(unescapeBraces);
+	  return expand(
+	    escapeBraces(str),
+	    max,
+	    maxLength,
+	    maxDepth,
+	    0,
+	    maxRewrites,
+	    { remaining: maxSteps },
+	    true
+	  ).map(unescapeBraces)
 	}
 
 	function embrace(str) {
-	  return '{' + str + '}';
+	  return '{' + str + '}'
 	}
 	function isPadded(el) {
-	  return /^-?0\d/.test(el);
+	  return /^-?0\d/.test(el)
 	}
 
 	function lte(i, y) {
-	  return i <= y;
+	  return i <= y
 	}
 	function gte(i, y) {
-	  return i >= y;
+	  return i >= y
 	}
 
 	// Build `{ acc[a] + pre + values[v] }` for every combination, capping the
 	// number of results at `max` and the total number of characters at `maxLength`.
 	// This is the one place output grows, so bounding it here keeps the single
 	// accumulator - and therefore memory - flat regardless of how many brace groups
-	// are combined (CVE-2026-14257).
-	function combine(
-	  acc,
-	  pre,
-	  values,
-	  max,
-	  maxLength,
-	  dropEmpties
-	) {
+	// are combined (CVE-2026-14257). Each result built is a step, since `max` and
+	// `maxLength` bound one combination, not how many brace groups are combined.
+	function combine(acc, pre, values, max, maxLength, dropEmpties, budget) {
 	  var out = [];
 	  var length = 0;
-	  for (var a = 0; a < acc.length; a++) {
-	    for (var v = 0; v < values.length; v++) {
-	      if (out.length >= max) return out
-	      var expansion = acc[a] + pre + values[v];
-	      // Bash drops empty results at the top level. Skip them before they count
-	      // against `max`, so `max` bounds the number of *kept* results.
-	      if (dropEmpties && !expansion) continue
-	      if (length + expansion.length > maxLength) return out
+	  // Bash drops empty results at the top level, and they don't count against
+	  // `max`, so `max` bounds the number of *kept* results. Only an empty
+	  // `acc[a] + pre` can make one, so for those the empty values are skipped
+	  // without being visited. Visiting them one at a time let a set of empties
+	  // cost `acc.length * values.length` while keeping nothing.
+	  var nonEmpty;
+	  outer: for (var a = 0; a < acc.length; a++) {
+	    var prefix = acc[a] + pre;
+	    var vs = values;
+	    if (dropEmpties && !prefix) {
+	      if (!nonEmpty) nonEmpty = values.filter(Boolean);
+	      vs = nonEmpty;
+	    }
+	    for (var v = 0; v < vs.length; v++) {
+	      if (out.length >= max) break outer
+	      var expansion = prefix + vs[v];
+	      if (length + expansion.length > maxLength) break outer
 	      out.push(expansion);
 	      length += expansion.length;
 	    }
 	  }
+	  budget.remaining -= out.length;
 	  return out
 	}
 
 	// The expansion values of a single numeric (`1..5`) or alphabetic (`a..e..2`)
-	// sequence body.
-	function expandSequence(
-	  body,
-	  isAlphaSequence,
-	  max,
-	  maxLength
-	) {
+	// sequence body, or `undefined` if the step budget runs out generating them.
+	function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
 	  var n = body.split(/\.\./);
 	  var N = [];
 	  // A sequence body always splits into two or three parts, but the compiler
@@ -86118,9 +87846,21 @@ function requireBraceExpansion$1 () {
 	    test = gte;
 	  }
 	  var pad = n.some(isPadded);
+	  // A padded value is built a character at a time to `width`, which the input
+	  // sets, so it costs one step per character: 64KB of
+	  // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
+	  // one step per value.
+	  var cost = pad ? width : 1;
 
 	  var length = 0;
 	  for (var i = x; test(i, y) && N.length < max; i += incr) {
+	    // Each value is a step. `max` and `maxLength` bound one sequence, but a
+	    // chain of them still generated up to `max` values each, however few
+	    // combining could keep.
+	    budget.remaining -= cost;
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
 	    var c;
 	    if (isAlphaSequence) {
 	      c = String.fromCharCode(i);
@@ -86155,13 +87895,17 @@ function requireBraceExpansion$1 () {
 	  maxDepth,
 	  depth,
 	  maxRewrites,
+	  budget,
 	  isTop
 	) {
+	  // An overdraft here makes the first scan refuse, so `str` stays literal.
+	  budget.remaining -= CALL_STEPS;
+
 	  // Too deeply nested to keep following: treat the rest as literal, the same
 	  // way a group that cannot expand is already handled. Truncating rather than
 	  // throwing keeps expansion total, matching `max` and `maxLength`.
 	  if (depth > maxDepth) {
-	    return [str];
+	    return [str]
 	  }
 
 	  // Consume the string's top-level brace groups left to right, threading a
@@ -86181,17 +87925,40 @@ function requireBraceExpansion$1 () {
 	  var rewrites = 0;
 	  var dropEmpties = false;
 	  var firstGroup = true;
+	  // `str` with its unmatched `{` masked, once a scan has run into them
+	  var masked = str;
 
 	  for (;;) {
-	    const m = balanced('{', '}', str);
+	    const m = balancedWithBudget(str, masked, budget);
 
-	    // No brace set left: the rest of the string is literal.
+	    // No brace set left, or no step budget left to look for one: the rest of
+	    // the string is literal.
 	    if (!m) {
-	      return combine(acc, str, [''], max, maxLength, dropEmpties)
+	      return combine(acc, str, [''], max, maxLength, dropEmpties, budget)
+	    }
+	    if (m.unmatched) {
+	      masked = maskUnmatchedOpens(masked, budget);
 	    }
 
 	    // no need to expand pre, since it is guaranteed to be free of brace-sets
 	    const pre = m.pre;
+
+	    // This set and the rest of the string, literal: for a set that cannot
+	    // expand, and for one the step budget runs out on. Once it is overdrawn,
+	    // every set still being expanded, at every level, stays literal like this -
+	    // otherwise each level above would go on combining, and wrapping and
+	    // expanding again, results the budget was too small for.
+	    var literal = function () {
+	      return combine(
+	        acc,
+	        pre + '{' + m.body + '}' + m.post,
+	        [''],
+	        max,
+	        maxLength,
+	        dropEmpties,
+	        budget
+	      )
+	    };
 
 	    if (/\$$/.test(pre)) {
 	      acc = combine(
@@ -86200,35 +87967,37 @@ function requireBraceExpansion$1 () {
 	        [''],
 	        max,
 	        maxLength,
-	        dropEmpties && !m.post.length
+	        dropEmpties && !m.post.length,
+	        budget
 	      );
 	      firstGroup = false;
 	      if (!m.post.length) break
 	      str = m.post;
+	      masked = masked.slice(m.end + 1);
 	      continue
 	    }
 
 	    var isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(
+	      m.body
+	    );
 	    var isSequence = isNumericSequence || isAlphaSequence;
 	    var isOptions = m.body.indexOf(',') >= 0;
 	    if (!isSequence && !isOptions) {
 	      // {a},b}
-	      if (rewrites < maxRewrites && m.post.match(/,(?!,).*\}/)) {
+	      if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
 	        rewrites++;
 	        str = m.pre + '{' + m.body + escClose + m.post;
+	        // Taking a `}` away never gives an unmatched `{` a partner, so what
+	        // is masked stays unmatched. The `{` it closed can be left without
+	        // one, and the next scan masks it.
+	        masked =
+	          masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
 	        isTop = true;
-	        continue;
+	        continue
 	      }
 	      // Nothing here expands, so the whole remaining string is literal.
-	      return combine(
-	        acc,
-	        pre + '{' + m.body + '}' + m.post,
-	        [''],
-	        max,
-	        maxLength,
-	        dropEmpties
-	      )
+	      return literal()
 	    }
 
 	    if (firstGroup) {
@@ -86238,25 +88007,57 @@ function requireBraceExpansion$1 () {
 
 	    var values;
 	    if (isSequence) {
-	      values = expandSequence(m.body, isAlphaSequence, max, maxLength);
+	      values = expandSequence(
+	        m.body,
+	        isAlphaSequence,
+	        max,
+	        maxLength,
+	        budget
+	      );
+	      if (!values) {
+	        return literal()
+	      }
 	    } else {
-	      var n = parseCommaParts(m.body);
+	      var n = parseCommaParts(m.body, budget);
+	      // The step budget ran out partway through the set.
+	      if (!n) {
+	        return literal()
+	      }
 	      if (n.length === 1 && n[0] !== undefined) {
 	        // x{{a,b}}y ==> x{a}y x{b}y
-	        n = expand(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, false).map(embrace);
+	        n = expand(
+	          n[0],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        ).map(embrace);
+	        // The step budget ran out expanding the set's only part.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
 	        //XXX is this necessary? Can't seem to hit it in tests.
 	        /* c8 ignore start */
 	        if (n.length === 1) {
-	          acc = combine(
+	          var single = combine(
 	            acc,
 	            pre + n[0],
 	            [''],
 	            max,
 	            maxLength,
-	            dropEmpties && !m.post.length
+	            dropEmpties && !m.post.length,
+	            budget
 	          );
+	          if (budget.remaining < 0) {
+	            return literal()
+	          }
+	          acc = single;
 	          if (!m.post.length) break
 	          str = m.post;
+	          masked = masked.slice(m.end + 1);
 	          continue
 	        }
 	        /* c8 ignore stop */
@@ -86277,11 +88078,27 @@ function requireBraceExpansion$1 () {
 	      values = [];
 	      var valuesLength = 0;
 	      outer: for (var j = 0; j < n.length; j++) {
-	        var expanded = expand(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, false);
+	        var expanded = expand(
+	          n[j],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        );
+	        // The step budget ran out expanding a member.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
 	        for (var k = 0; k < expanded.length; k++) {
 	          var v = expanded[k];
 	          if (dropsEmpties && !v) continue
-	          if (values.length >= max || valuesLength + v.length > maxLength) {
+	          if (
+	            values.length >= max ||
+	            valuesLength + v.length > maxLength
+	          ) {
 	            break outer
 	          }
 	          values.push(v);
@@ -86290,9 +88107,23 @@ function requireBraceExpansion$1 () {
 	      }
 	    }
 
-	    acc = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length);
+	    var next = combine(
+	      acc,
+	      pre,
+	      values,
+	      max,
+	      maxLength,
+	      dropEmpties && !m.post.length,
+	      budget
+	    );
+	    // The step budget ran out combining the set's values in.
+	    if (budget.remaining < 0) {
+	      return literal()
+	    }
+	    acc = next;
 	    if (!m.post.length) break
 	    str = m.post;
+	    masked = masked.slice(m.end + 1);
 	  }
 
 	  return acc
@@ -90447,10 +92278,10 @@ function ensureAsync(fn) {
  * }
  *
  */
-function every(coll, iteratee, callback) {
+function every$1(coll, iteratee, callback) {
     return _createTester(bool => !bool, res => !res)(eachOf$1, coll, iteratee, callback)
 }
-var every$1 = awaitify(every, 3);
+var every$1$1 = awaitify(every$1, 3);
 
 /**
  * The same as [`every`]{@link module:Collections.every} but runs a maximum of `limit` async operations at a time.
@@ -92860,7 +94691,7 @@ function timeout(asyncFn, milliseconds, info) {
     });
 }
 
-function range(size) {
+function range$1(size) {
     var result = Array(size);
     while (size--) {
         result[size] = size;
@@ -92887,7 +94718,7 @@ function range(size) {
  */
 function timesLimit(count, limit, iteratee, callback) {
     var _iteratee = wrapAsync(iteratee);
-    return mapLimit$1(range(count), limit, _iteratee, callback);
+    return mapLimit$1(range$1(count), limit, _iteratee, callback);
 }
 
 /**
@@ -93423,7 +95254,7 @@ var index = {
     eachOfSeries: eachOfSeries$1,
     eachSeries: eachSeries$1,
     ensureAsync,
-    every: every$1,
+    every: every$1$1,
     everyLimit: everyLimit$1,
     everySeries: everySeries$1,
     filter: filter$1,
@@ -93475,7 +95306,7 @@ var index = {
     whilst: whilst$1,
 
     // aliases
-    all: every$1,
+    all: every$1$1,
     allLimit: everyLimit$1,
     allSeries: everySeries$1,
     any: some$1,
@@ -93506,7 +95337,7 @@ var index = {
 
 var async = /*#__PURE__*/Object.freeze({
     __proto__: null,
-    all: every$1,
+    all: every$1$1,
     allLimit: everyLimit$1,
     allSeries: everySeries$1,
     any: some$1,
@@ -93541,7 +95372,7 @@ var async = /*#__PURE__*/Object.freeze({
     eachOfSeries: eachOfSeries$1,
     eachSeries: eachSeries$1,
     ensureAsync: ensureAsync,
-    every: every$1,
+    every: every$1$1,
     everyLimit: everyLimit$1,
     everySeries: everySeries$1,
     filter: filter$1,
@@ -94686,18 +96517,18 @@ function requireProcessNextickArgs () {
 	return processNextickArgs.exports;
 }
 
-var isarray;
-var hasRequiredIsarray;
+var isarray$1;
+var hasRequiredIsarray$1;
 
-function requireIsarray () {
-	if (hasRequiredIsarray) return isarray;
-	hasRequiredIsarray = 1;
+function requireIsarray$1 () {
+	if (hasRequiredIsarray$1) return isarray$1;
+	hasRequiredIsarray$1 = 1;
 	var toString = {}.toString;
 
-	isarray = Array.isArray || function (arr) {
+	isarray$1 = Array.isArray || function (arr) {
 	  return toString.call(arr) == '[object Array]';
 	};
-	return isarray;
+	return isarray$1;
 }
 
 var stream$1;
@@ -96224,7 +98055,7 @@ function require_stream_readable () {
 	_stream_readable = Readable;
 
 	/*<replacement>*/
-	var isArray = requireIsarray();
+	var isArray = requireIsarray$1();
 	/*</replacement>*/
 
 	/*<replacement>*/
@@ -97890,11 +99721,11 @@ function require_baseGetTag () {
  */
 
 var isObject_1;
-var hasRequiredIsObject;
+var hasRequiredIsObject$2;
 
-function requireIsObject () {
-	if (hasRequiredIsObject) return isObject_1;
-	hasRequiredIsObject = 1;
+function requireIsObject$2 () {
+	if (hasRequiredIsObject$2) return isObject_1;
+	hasRequiredIsObject$2 = 1;
 	function isObject(value) {
 	  var type = typeof value;
 	  return value != null && (type == 'object' || type == 'function');
@@ -97911,7 +99742,7 @@ function requireIsFunction () {
 	if (hasRequiredIsFunction) return isFunction_1;
 	hasRequiredIsFunction = 1;
 	var baseGetTag = require_baseGetTag(),
-	    isObject = requireIsObject();
+	    isObject = requireIsObject$2();
 
 	/** `Object#toString` result references. */
 	var asyncTag = '[object AsyncFunction]',
@@ -98038,7 +99869,7 @@ function require_baseIsNative () {
 	hasRequired_baseIsNative = 1;
 	var isFunction = requireIsFunction(),
 	    isMasked = require_isMasked(),
-	    isObject = requireIsObject(),
+	    isObject = requireIsObject$2(),
 	    toSource = require_toSource();
 
 	/**
@@ -98460,7 +100291,7 @@ function require_isIterateeCall () {
 	var eq = requireEq(),
 	    isArrayLike = requireIsArrayLike(),
 	    isIndex = require_isIndex(),
-	    isObject = requireIsObject();
+	    isObject = requireIsObject$2();
 
 	/**
 	 * Checks if the given arguments are from an iteratee call.
@@ -98587,11 +100418,11 @@ function require_baseIsArguments () {
 }
 
 var isArguments_1;
-var hasRequiredIsArguments;
+var hasRequiredIsArguments$1;
 
-function requireIsArguments () {
-	if (hasRequiredIsArguments) return isArguments_1;
-	hasRequiredIsArguments = 1;
+function requireIsArguments$1 () {
+	if (hasRequiredIsArguments$1) return isArguments_1;
+	hasRequiredIsArguments$1 = 1;
 	var baseIsArguments = require_baseIsArguments(),
 	    isObjectLike = requireIsObjectLike();
 
@@ -98656,11 +100487,11 @@ function requireIsArguments () {
  */
 
 var isArray_1;
-var hasRequiredIsArray;
+var hasRequiredIsArray$2;
 
-function requireIsArray () {
-	if (hasRequiredIsArray) return isArray_1;
-	hasRequiredIsArray = 1;
+function requireIsArray$2 () {
+	if (hasRequiredIsArray$2) return isArray_1;
+	hasRequiredIsArray$2 = 1;
 	var isArray = Array.isArray;
 
 	isArray_1 = isArray;
@@ -98885,11 +100716,11 @@ function require_nodeUtil () {
 }
 
 var isTypedArray_1;
-var hasRequiredIsTypedArray;
+var hasRequiredIsTypedArray$1;
 
-function requireIsTypedArray () {
-	if (hasRequiredIsTypedArray) return isTypedArray_1;
-	hasRequiredIsTypedArray = 1;
+function requireIsTypedArray$1 () {
+	if (hasRequiredIsTypedArray$1) return isTypedArray_1;
+	hasRequiredIsTypedArray$1 = 1;
 	var baseIsTypedArray = require_baseIsTypedArray(),
 	    baseUnary = require_baseUnary(),
 	    nodeUtil = require_nodeUtil();
@@ -98927,11 +100758,11 @@ function require_arrayLikeKeys () {
 	if (hasRequired_arrayLikeKeys) return _arrayLikeKeys;
 	hasRequired_arrayLikeKeys = 1;
 	var baseTimes = require_baseTimes(),
-	    isArguments = requireIsArguments(),
-	    isArray = requireIsArray(),
+	    isArguments = requireIsArguments$1(),
+	    isArray = requireIsArray$2(),
 	    isBuffer = requireIsBuffer(),
 	    isIndex = require_isIndex(),
-	    isTypedArray = requireIsTypedArray();
+	    isTypedArray = requireIsTypedArray$1();
 
 	/** Used for built-in method references. */
 	var objectProto = Object.prototype;
@@ -99042,7 +100873,7 @@ var hasRequired_baseKeysIn;
 function require_baseKeysIn () {
 	if (hasRequired_baseKeysIn) return _baseKeysIn;
 	hasRequired_baseKeysIn = 1;
-	var isObject = requireIsObject(),
+	var isObject = requireIsObject$2(),
 	    isPrototype = require_isPrototype(),
 	    nativeKeysIn = require_nativeKeysIn();
 
@@ -100255,7 +102086,7 @@ const ATTRIBUTE = 3;
  * @param {any} x The value to check.
  * @returns {boolean} `true` if the value is an object.
  */
-function isObject(x) {
+function isObject$2(x) {
     return x !== null && typeof x === "object" //eslint-disable-line no-restricted-syntax
 }
 
@@ -100296,7 +102127,7 @@ function defineEventAttributeDescriptor(eventName) {
         },
 
         set(listener) {
-            if (typeof listener !== "function" && !isObject(listener)) {
+            if (typeof listener !== "function" && !isObject$2(listener)) {
                 listener = null; // eslint-disable-line no-param-reassign
             }
             const listeners = getListeners(this);
@@ -100429,12 +102260,12 @@ EventTarget$1.prototype = {
         if (listener == null) {
             return
         }
-        if (typeof listener !== "function" && !isObject(listener)) {
+        if (typeof listener !== "function" && !isObject$2(listener)) {
             throw new TypeError("'listener' should be a function or an object.")
         }
 
         const listeners = getListeners(this);
-        const optionsIsObj = isObject(options);
+        const optionsIsObj = isObject$2(options);
         const capture = optionsIsObj
             ? Boolean(options.capture)
             : Boolean(options);
@@ -100485,7 +102316,7 @@ EventTarget$1.prototype = {
         }
 
         const listeners = getListeners(this);
-        const capture = isObject(options)
+        const capture = isObject$2(options)
             ? Boolean(options.capture)
             : Boolean(options);
         const listenerType = capture ? CAPTURE : BUBBLE;
@@ -101426,14 +103257,41 @@ function requireValidators () {
 var endOfStream = {exports: {}};
 
 var process$1;
-var hasRequiredProcess;
+var hasRequiredProcess$1;
 
-function requireProcess () {
-	if (hasRequiredProcess) return process$1;
-	hasRequiredProcess = 1;
+function requireProcess$1 () {
+	if (hasRequiredProcess$1) return process$1;
+	hasRequiredProcess$1 = 1;
 	// for now just expose the builtin process global from node.js
 	process$1 = commonjsGlobal.process;
 	return process$1;
+}
+
+var process_1;
+var hasRequiredProcess;
+
+function requireProcess () {
+	if (hasRequiredProcess) return process_1;
+	hasRequiredProcess = 1;
+
+	/* wraps the internal process module, circumventing issues with some polyfills (see #539) */
+	const process = ((base, esmKey, keys, isValid) => {
+	  if (esmKey in base && base[esmKey] === true) {
+	    let candidate;
+	    for (const key of keys) {
+	      if (!(key in base)) {
+	        continue
+	      }
+	      candidate = base[key];
+	      if (isValid(candidate)) {
+	        return candidate
+	      }
+	    }
+	  }
+	  return base
+	})(requireProcess$1(), '__esModule', ['default', 'process'], (candidate) => 'nextTick' in candidate);
+	process_1 = process;
+	return process_1;
 }
 
 var utils;
@@ -102408,8 +104266,13 @@ function requireLegacy () {
 
 	  // Don't leave dangling pipes when there are errors.
 	  function onerror(er) {
+	    var _this$listenerCount;
 	    cleanup();
-	    if (EE.listenerCount(this, 'error') === 0) {
+	    if (
+	      ((_this$listenerCount = this.listenerCount) === null || _this$listenerCount === undefined
+	        ? undefined
+	        : _this$listenerCount.call(this, 'error')) === 0
+	    ) {
 	      this.emit('error', er);
 	    }
 	  }
@@ -107372,8 +109235,8 @@ function require_isFlattenable () {
 	if (hasRequired_isFlattenable) return _isFlattenable;
 	hasRequired_isFlattenable = 1;
 	var Symbol = require_Symbol(),
-	    isArguments = requireIsArguments(),
-	    isArray = requireIsArray();
+	    isArguments = requireIsArguments$1(),
+	    isArray = requireIsArray$2();
 
 	/** Built-in value references. */
 	var spreadableSymbol = Symbol ? Symbol.isConcatSpreadable : undefined;
@@ -108634,20 +110497,20 @@ function requireDifference () {
 	return difference_1;
 }
 
-var _Set;
-var hasRequired_Set;
+var _Set$1;
+var hasRequired_Set$1;
 
-function require_Set () {
-	if (hasRequired_Set) return _Set;
-	hasRequired_Set = 1;
+function require_Set$1 () {
+	if (hasRequired_Set$1) return _Set$1;
+	hasRequired_Set$1 = 1;
 	var getNative = require_getNative(),
 	    root = require_root();
 
 	/* Built-in method references that are verified to be native. */
 	var Set = getNative(root, 'Set');
 
-	_Set = Set;
-	return _Set;
+	_Set$1 = Set;
+	return _Set$1;
 }
 
 /**
@@ -108711,7 +110574,7 @@ var hasRequired_createSet;
 function require_createSet () {
 	if (hasRequired_createSet) return _createSet;
 	hasRequired_createSet = 1;
-	var Set = require_Set(),
+	var Set = require_Set$1(),
 	    noop = requireNoop(),
 	    setToArray = require_setToArray();
 
@@ -109044,11 +110907,11 @@ function requireBraceExpansion () {
 
 	braceExpansion = expandTop;
 
-	var escSlash = '\0SLASH'+Math.random()+'\0';
-	var escOpen = '\0OPEN'+Math.random()+'\0';
-	var escClose = '\0CLOSE'+Math.random()+'\0';
-	var escComma = '\0COMMA'+Math.random()+'\0';
-	var escPeriod = '\0PERIOD'+Math.random()+'\0';
+	var escSlash = '\0SLASH' + Math.random().toFixed(16) + '\0';
+	var escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
+	var escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
+	var escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
+	var escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
 
 	var EXPANSION_MAX = 100000;
 
@@ -109084,28 +110947,56 @@ function requireBraceExpansion () {
 	// times the scan may restart. Real `{a},b}` input needs a handful.
 	var EXPANSION_MAX_REWRITES = 1000;
 
+	// `EXPANSION_MAX_STEPS` bounds the work one `expandTop` call does, which `max`,
+	// `maxLength` and `maxDepth` don't: nested sets are rescanned at every level
+	// and chained groups each rebuild up to `max` results, so 2KB of input could
+	// block the event loop for over 30 seconds. Each character scanned, result
+	// built and sequence value generated is a step, and each `expand` call costs
+	// `CALL_STEPS` more. Past the budget, the set being expanded and everything
+	// after it stay literal. A glob needs a few hundred steps, and nesting all the
+	// way to `EXPANSION_MAX_DEPTH` about 4M.
+	var EXPANSION_MAX_STEPS = 20000000;
+
+	// What one `expand` call costs on top of what it scans and builds. Setting
+	// one up takes about as long as scanning 16 characters, and a set whose
+	// results are wrapped to be expanded again makes one call per result, each
+	// scanning and building next to nothing: 64KB of
+	// `('{{' + ','.repeat(316) + '}{' + ','.repeat(316) + '}}').repeat(n)` made
+	// 4M such calls, which spent the budget three times as slowly as anything
+	// else.
+	var CALL_STEPS = 16;
+
 	function numeric(str) {
-	  return parseInt(str, 10) == str
-	    ? parseInt(str, 10)
-	    : str.charCodeAt(0);
+	  return parseInt(str, 10) == str ? parseInt(str, 10) : str.charCodeAt(0)
 	}
 
 	function escapeBraces(str) {
-	  return str.split('\\\\').join(escSlash)
-	            .split('\\{').join(escOpen)
-	            .split('\\}').join(escClose)
-	            .split('\\,').join(escComma)
-	            .split('\\.').join(escPeriod);
+	  return str
+	    .split('\\\\')
+	    .join(escSlash)
+	    .split('\\{')
+	    .join(escOpen)
+	    .split('\\}')
+	    .join(escClose)
+	    .split('\\,')
+	    .join(escComma)
+	    .split('\\.')
+	    .join(escPeriod)
 	}
 
 	function unescapeBraces(str) {
-	  return str.split(escSlash).join('\\')
-	            .split(escOpen).join('{')
-	            .split(escClose).join('}')
-	            .split(escComma).join(',')
-	            .split(escPeriod).join('.');
+	  return str
+	    .split(escSlash)
+	    .join('\\')
+	    .split(escOpen)
+	    .join('{')
+	    .split(escClose)
+	    .join('}')
+	    .split(escComma)
+	    .join(',')
+	    .split(escPeriod)
+	    .join('.')
 	}
-
 
 	// Like `target.push(...items)` but doesn't overflow the stack
 	function pushAll(target, items) {
@@ -109114,10 +111005,96 @@ function requireBraceExpansion () {
 	  }
 	}
 
+	// `budget` is `{ remaining }`, one counter shared by every level and group of
+	// an `expandTop` call, so the bound holds for the call as a whole.
+	//
+	// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
+	// and charged for the characters it walks: up to the group's `}`, or the
+	// whole string when there is no match or unmatched `{` come first, which
+	// `unmatched` then flags for masking. Once a call overdraws the budget, it
+	// and every later one return undefined, so the rest stays literal.
+	function balancedWithBudget(str, masked, budget) {
+	  if (budget.remaining < 0) {
+	    return undefined
+	  }
+	  var r = balanced.range('{', '}', masked);
+	  var unmatched = r !== undefined && masked.indexOf('{') < r[0];
+	  budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
+	  if (!r || budget.remaining < 0) {
+	    return undefined
+	  }
+	  return {
+	    end: r[1],
+	    pre: str.slice(0, r[0]),
+	    body: str.slice(r[0] + 1, r[1]),
+	    post: str.slice(r[1] + 1),
+	    unmatched: unmatched,
+	  }
+	}
+
+	// `masked` with every `{` that has no matching `}` swapped for a `\0`, which
+	// keeps the length, so a scan of it still lines up with the string it was
+	// made from. Such a `{` is literal either way, but `balanced` only learns that
+	// one is unmatched by reading to the end of the string, so with one at the
+	// head of every group (`'{a,{b,c}'.repeat(n)`) each scan read the rest of the
+	// input. That was quadratic, and once the step budget charged for it, it ran
+	// out partway through and left the rest literal. A scan of the masked copy
+	// stops at the group's `}`. It is one pass, charged as such.
+	function maskUnmatchedOpens(masked, budget) {
+	  budget.remaining -= masked.length;
+	  var open = [];
+	  for (var i = 0; i < masked.length; i++) {
+	    var c = masked.charCodeAt(i);
+	    if (c === 0x7b) {
+	      open.push(i);
+	    } else if (c === 0x7d && open.length) {
+	      open.pop();
+	    }
+	  }
+	  var out = '';
+	  var last = 0;
+	  for (var j = 0; j < open.length; j++) {
+	    out += masked.slice(last, open[j]) + '\0';
+	    last = open[j] + 1;
+	  }
+	  return out + masked.slice(last)
+	}
+
+	// Whether `str` has a `,` not followed by another `,`, with a `}` after it on
+	// the same line - what `/,(?!,).*\}/.test(str)` asks, answered in one pass from
+	// the end. The regex tries every `,` and backtracks through the rest of its
+	// line from each, which is quadratic, and the `{a},b}` rewrite asks again on
+	// every pass. Like a scan, it is charged for the whole string and refused if
+	// that overdraws the budget.
+	function commaSetFollows(str, budget) {
+	  budget.remaining -= str.length;
+	  if (budget.remaining < 0) {
+	    return false
+	  }
+	  // Whether a `}` follows the current position before the line ends
+	  var close = false;
+	  for (var i = str.length - 1; i >= 0; i--) {
+	    var c = str.charCodeAt(i);
+	    if (c === 0x7d) {
+	      close = true;
+	    } else if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
+	      // A line terminator, which `.` does not match
+	      close = false;
+	    } else if (c === 0x2c && close && str.charCodeAt(i + 1) !== 0x2c) {
+	      return true
+	    }
+	  }
+	  return false
+	}
+
 	// Basically just str.split(","), but handling cases
 	// where we have nested braced sections, which should be
 	// treated as individual members, like {a,{b,c},d}
-	function parseCommaParts(str) {
+	//
+	// Returns `undefined` if the step budget runs out before the whole set is
+	// split, since splitting what is left on every comma would tear apart the
+	// nested sets it still holds.
+	function parseCommaParts(str, budget) {
 	  var parts = [];
 
 	  // Walk the brace groups iteratively. Recursing on `post` once per group let a
@@ -109129,13 +111106,18 @@ function requireBraceExpansion () {
 	  var carry = '';
 
 	  for (;;) {
-	    var m = balanced('{', '}', str);
+	    // A set's body holds no unmatched `{`, so there is nothing to mask.
+	    var m = balancedWithBudget(str, str, budget);
+
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
 
 	    if (!m) {
 	      var tail = str.split(',');
 	      tail[0] = carry + tail[0];
 	      pushAll(parts, tail);
-	      return parts;
+	      return parts
 	    }
 
 	    var pre = m.pre;
@@ -109144,11 +111126,11 @@ function requireBraceExpansion () {
 	    var p = pre.split(',');
 
 	    p[0] = carry + p[0];
-	    p[p.length-1] += '{' + body + '}';
+	    p[p.length - 1] += '{' + body + '}';
 
 	    if (!post.length) {
 	      pushAll(parts, p);
-	      return parts;
+	      return parts
 	    }
 
 	    carry = p.pop();
@@ -109157,15 +111139,24 @@ function requireBraceExpansion () {
 	  }
 	}
 
+	// An option that is left out or null, or that is NaN, gets its default. Every
+	// comparison against NaN is false, so a NaN bound would never be reached:
+	// `{ maxSteps: NaN }` let 15KB of input block the event loop for 16 seconds,
+	// and `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
+	// `Infinity` to lift a bound.
+	function bound(value, fallback) {
+	  return value == null || isNaN(value) ? fallback : value
+	}
+
 	function expandTop(str, options) {
-	  if (!str)
-	    return [];
+	  if (!str) return []
 
 	  options = options || {};
-	  var max = options.max == null ? EXPANSION_MAX : options.max;
-	  var maxLength = options.maxLength == null ? EXPANSION_MAX_LENGTH : options.maxLength;
-	  var maxDepth = options.maxDepth == null ? EXPANSION_MAX_DEPTH : options.maxDepth;
-	  var maxRewrites = options.maxRewrites == null ? EXPANSION_MAX_REWRITES : options.maxRewrites;
+	  var max = bound(options.max, EXPANSION_MAX);
+	  var maxLength = bound(options.maxLength, EXPANSION_MAX_LENGTH);
+	  var maxDepth = bound(options.maxDepth, EXPANSION_MAX_DEPTH);
+	  var maxRewrites = bound(options.maxRewrites, EXPANSION_MAX_REWRITES);
+	  var maxSteps = bound(options.maxSteps, EXPANSION_MAX_STEPS);
 
 	  // I don't know why Bash 4.3 does this, but it does.
 	  // Anything starting with {} will have the first two bytes preserved
@@ -109177,61 +111168,69 @@ function requireBraceExpansion () {
 	    str = '\\{\\}' + str.substr(2);
 	  }
 
-	  return expand(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, true).map(unescapeBraces);
+	  return expand(
+	    escapeBraces(str),
+	    max,
+	    maxLength,
+	    maxDepth,
+	    0,
+	    maxRewrites,
+	    { remaining: maxSteps },
+	    true
+	  ).map(unescapeBraces)
 	}
 
 	function embrace(str) {
-	  return '{' + str + '}';
+	  return '{' + str + '}'
 	}
 	function isPadded(el) {
-	  return /^-?0\d/.test(el);
+	  return /^-?0\d/.test(el)
 	}
 
 	function lte(i, y) {
-	  return i <= y;
+	  return i <= y
 	}
 	function gte(i, y) {
-	  return i >= y;
+	  return i >= y
 	}
 
 	// Build `{ acc[a] + pre + values[v] }` for every combination, capping the
 	// number of results at `max` and the total number of characters at `maxLength`.
 	// This is the one place output grows, so bounding it here keeps the single
 	// accumulator - and therefore memory - flat regardless of how many brace groups
-	// are combined (CVE-2026-14257).
-	function combine(
-	  acc,
-	  pre,
-	  values,
-	  max,
-	  maxLength,
-	  dropEmpties
-	) {
+	// are combined (CVE-2026-14257). Each result built is a step, since `max` and
+	// `maxLength` bound one combination, not how many brace groups are combined.
+	function combine(acc, pre, values, max, maxLength, dropEmpties, budget) {
 	  var out = [];
 	  var length = 0;
-	  for (var a = 0; a < acc.length; a++) {
-	    for (var v = 0; v < values.length; v++) {
-	      if (out.length >= max) return out
-	      var expansion = acc[a] + pre + values[v];
-	      // Bash drops empty results at the top level. Skip them before they count
-	      // against `max`, so `max` bounds the number of *kept* results.
-	      if (dropEmpties && !expansion) continue
-	      if (length + expansion.length > maxLength) return out
+	  // Bash drops empty results at the top level, and they don't count against
+	  // `max`, so `max` bounds the number of *kept* results. Only an empty
+	  // `acc[a] + pre` can make one, so for those the empty values are skipped
+	  // without being visited. Visiting them one at a time let a set of empties
+	  // cost `acc.length * values.length` while keeping nothing.
+	  var nonEmpty;
+	  outer: for (var a = 0; a < acc.length; a++) {
+	    var prefix = acc[a] + pre;
+	    var vs = values;
+	    if (dropEmpties && !prefix) {
+	      if (!nonEmpty) nonEmpty = values.filter(Boolean);
+	      vs = nonEmpty;
+	    }
+	    for (var v = 0; v < vs.length; v++) {
+	      if (out.length >= max) break outer
+	      var expansion = prefix + vs[v];
+	      if (length + expansion.length > maxLength) break outer
 	      out.push(expansion);
 	      length += expansion.length;
 	    }
 	  }
+	  budget.remaining -= out.length;
 	  return out
 	}
 
 	// The expansion values of a single numeric (`1..5`) or alphabetic (`a..e..2`)
-	// sequence body.
-	function expandSequence(
-	  body,
-	  isAlphaSequence,
-	  max,
-	  maxLength
-	) {
+	// sequence body, or `undefined` if the step budget runs out generating them.
+	function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
 	  var n = body.split(/\.\./);
 	  var N = [];
 	  // A sequence body always splits into two or three parts, but the compiler
@@ -109255,9 +111254,21 @@ function requireBraceExpansion () {
 	    test = gte;
 	  }
 	  var pad = n.some(isPadded);
+	  // A padded value is built a character at a time to `width`, which the input
+	  // sets, so it costs one step per character: 64KB of
+	  // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
+	  // one step per value.
+	  var cost = pad ? width : 1;
 
 	  var length = 0;
 	  for (var i = x; test(i, y) && N.length < max; i += incr) {
+	    // Each value is a step. `max` and `maxLength` bound one sequence, but a
+	    // chain of them still generated up to `max` values each, however few
+	    // combining could keep.
+	    budget.remaining -= cost;
+	    if (budget.remaining < 0) {
+	      return undefined
+	    }
 	    var c;
 	    if (isAlphaSequence) {
 	      c = String.fromCharCode(i);
@@ -109292,13 +111303,17 @@ function requireBraceExpansion () {
 	  maxDepth,
 	  depth,
 	  maxRewrites,
+	  budget,
 	  isTop
 	) {
+	  // An overdraft here makes the first scan refuse, so `str` stays literal.
+	  budget.remaining -= CALL_STEPS;
+
 	  // Too deeply nested to keep following: treat the rest as literal, the same
 	  // way a group that cannot expand is already handled. Truncating rather than
 	  // throwing keeps expansion total, matching `max` and `maxLength`.
 	  if (depth > maxDepth) {
-	    return [str];
+	    return [str]
 	  }
 
 	  // Consume the string's top-level brace groups left to right, threading a
@@ -109318,17 +111333,40 @@ function requireBraceExpansion () {
 	  var rewrites = 0;
 	  var dropEmpties = false;
 	  var firstGroup = true;
+	  // `str` with its unmatched `{` masked, once a scan has run into them
+	  var masked = str;
 
 	  for (;;) {
-	    const m = balanced('{', '}', str);
+	    const m = balancedWithBudget(str, masked, budget);
 
-	    // No brace set left: the rest of the string is literal.
+	    // No brace set left, or no step budget left to look for one: the rest of
+	    // the string is literal.
 	    if (!m) {
-	      return combine(acc, str, [''], max, maxLength, dropEmpties)
+	      return combine(acc, str, [''], max, maxLength, dropEmpties, budget)
+	    }
+	    if (m.unmatched) {
+	      masked = maskUnmatchedOpens(masked, budget);
 	    }
 
 	    // no need to expand pre, since it is guaranteed to be free of brace-sets
 	    const pre = m.pre;
+
+	    // This set and the rest of the string, literal: for a set that cannot
+	    // expand, and for one the step budget runs out on. Once it is overdrawn,
+	    // every set still being expanded, at every level, stays literal like this -
+	    // otherwise each level above would go on combining, and wrapping and
+	    // expanding again, results the budget was too small for.
+	    var literal = function () {
+	      return combine(
+	        acc,
+	        pre + '{' + m.body + '}' + m.post,
+	        [''],
+	        max,
+	        maxLength,
+	        dropEmpties,
+	        budget
+	      )
+	    };
 
 	    if (/\$$/.test(pre)) {
 	      acc = combine(
@@ -109337,35 +111375,37 @@ function requireBraceExpansion () {
 	        [''],
 	        max,
 	        maxLength,
-	        dropEmpties && !m.post.length
+	        dropEmpties && !m.post.length,
+	        budget
 	      );
 	      firstGroup = false;
 	      if (!m.post.length) break
 	      str = m.post;
+	      masked = masked.slice(m.end + 1);
 	      continue
 	    }
 
 	    var isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+	    var isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(
+	      m.body
+	    );
 	    var isSequence = isNumericSequence || isAlphaSequence;
 	    var isOptions = m.body.indexOf(',') >= 0;
 	    if (!isSequence && !isOptions) {
 	      // {a},b}
-	      if (rewrites < maxRewrites && m.post.match(/,(?!,).*\}/)) {
+	      if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
 	        rewrites++;
 	        str = m.pre + '{' + m.body + escClose + m.post;
+	        // Taking a `}` away never gives an unmatched `{` a partner, so what
+	        // is masked stays unmatched. The `{` it closed can be left without
+	        // one, and the next scan masks it.
+	        masked =
+	          masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
 	        isTop = true;
-	        continue;
+	        continue
 	      }
 	      // Nothing here expands, so the whole remaining string is literal.
-	      return combine(
-	        acc,
-	        pre + '{' + m.body + '}' + m.post,
-	        [''],
-	        max,
-	        maxLength,
-	        dropEmpties
-	      )
+	      return literal()
 	    }
 
 	    if (firstGroup) {
@@ -109375,25 +111415,57 @@ function requireBraceExpansion () {
 
 	    var values;
 	    if (isSequence) {
-	      values = expandSequence(m.body, isAlphaSequence, max, maxLength);
+	      values = expandSequence(
+	        m.body,
+	        isAlphaSequence,
+	        max,
+	        maxLength,
+	        budget
+	      );
+	      if (!values) {
+	        return literal()
+	      }
 	    } else {
-	      var n = parseCommaParts(m.body);
+	      var n = parseCommaParts(m.body, budget);
+	      // The step budget ran out partway through the set.
+	      if (!n) {
+	        return literal()
+	      }
 	      if (n.length === 1 && n[0] !== undefined) {
 	        // x{{a,b}}y ==> x{a}y x{b}y
-	        n = expand(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, false).map(embrace);
+	        n = expand(
+	          n[0],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        ).map(embrace);
+	        // The step budget ran out expanding the set's only part.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
 	        //XXX is this necessary? Can't seem to hit it in tests.
 	        /* c8 ignore start */
 	        if (n.length === 1) {
-	          acc = combine(
+	          var single = combine(
 	            acc,
 	            pre + n[0],
 	            [''],
 	            max,
 	            maxLength,
-	            dropEmpties && !m.post.length
+	            dropEmpties && !m.post.length,
+	            budget
 	          );
+	          if (budget.remaining < 0) {
+	            return literal()
+	          }
+	          acc = single;
 	          if (!m.post.length) break
 	          str = m.post;
+	          masked = masked.slice(m.end + 1);
 	          continue
 	        }
 	        /* c8 ignore stop */
@@ -109414,11 +111486,27 @@ function requireBraceExpansion () {
 	      values = [];
 	      var valuesLength = 0;
 	      outer: for (var j = 0; j < n.length; j++) {
-	        var expanded = expand(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, false);
+	        var expanded = expand(
+	          n[j],
+	          max,
+	          maxLength,
+	          maxDepth,
+	          depth + 1,
+	          maxRewrites,
+	          budget,
+	          false
+	        );
+	        // The step budget ran out expanding a member.
+	        if (budget.remaining < 0) {
+	          return literal()
+	        }
 	        for (var k = 0; k < expanded.length; k++) {
 	          var v = expanded[k];
 	          if (dropsEmpties && !v) continue
-	          if (values.length >= max || valuesLength + v.length > maxLength) {
+	          if (
+	            values.length >= max ||
+	            valuesLength + v.length > maxLength
+	          ) {
 	            break outer
 	          }
 	          values.push(v);
@@ -109427,9 +111515,23 @@ function requireBraceExpansion () {
 	      }
 	    }
 
-	    acc = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length);
+	    var next = combine(
+	      acc,
+	      pre,
+	      values,
+	      max,
+	      maxLength,
+	      dropEmpties && !m.post.length,
+	      budget
+	    );
+	    // The step budget ran out combining the set's values in.
+	    if (budget.remaining < 0) {
+	      return literal()
+	    }
+	    acc = next;
 	    if (!m.post.length) break
 	    str = m.post;
+	    masked = masked.slice(m.end + 1);
 	  }
 
 	  return acc
@@ -123043,7 +125145,7 @@ function requireHeaders () {
 	  b4a.write(buf, encodeOct(opts.uid, 6), 108);
 	  b4a.write(buf, encodeOct(opts.gid, 6), 116);
 	  encodeSize(opts.size, buf, 124);
-	  b4a.write(buf, encodeOct((opts.mtime.getTime() / 1000) | 0, 11), 136);
+	  encodeSize(Math.floor(opts.mtime.getTime() / 1000) || 0, buf, 136);
 
 	  buf[156] = ZERO_OFFSET + toTypeflag(opts.type);
 
@@ -123215,7 +125317,7 @@ function requireHeaders () {
 	}
 
 	function encodeSizeBin (num, buf, off) {
-	  buf[off] = 0x80;
+	  buf[off] = num < 0 ? 0xff : 0x80;
 	  for (let i = 11; i > 0; i--) {
 	    buf[off + i] = num & 0xff;
 	    num = Math.floor(num / 0x100);
@@ -123223,7 +125325,7 @@ function requireHeaders () {
 	}
 
 	function encodeSize (num, buf, off) {
-	  if (num.toString(8).length > 11) {
+	  if (num < 0 || num.toString(8).length > 11) {
 	    encodeSizeBin(num, buf, off);
 	  } else {
 	    b4a.write(buf, encodeOct(num, 11), off);
@@ -123258,7 +125360,7 @@ function requireHeaders () {
 	    sum += tuple[i] * Math.pow(256, i);
 	  }
 
-	  return positive ? sum : -1 * sum
+	  return positive ? sum : -(sum + 1)
 	}
 
 	function decodeOct (val, offset, length) {
@@ -123370,6 +125472,9 @@ function requireExtract$1 () {
 	    this.offset = offset;
 
 	    this._parent = self;
+
+	    // errors are always forwarded to the parent, so the entry itself should never throw an unhandled one
+	    this.on('error', noop);
 	  }
 
 	  _read (cb) {
@@ -123414,6 +125519,7 @@ function requireExtract$1 () {
 	    this._longHeader = false;
 	    this._callback = noop;
 	    this._locked = false;
+	    this._updating = false;
 	    this._finished = false;
 	    this._pax = null;
 	    this._paxGlobal = null;
@@ -123515,12 +125621,12 @@ function requireExtract$1 () {
 	        this._gnuLongLinkPath = headers.decodeLongPath(buf, this._filenameEncoding);
 	        break
 	      case 'pax-global-header':
-	        this._paxGlobal = headers.decodePax(buf);
+	        this._paxGlobal = validatePax(headers.decodePax(buf));
 	        break
 	      case 'pax-header':
 	        this._pax = this._paxGlobal === null
-	          ? headers.decodePax(buf)
-	          : Object.assign({}, this._paxGlobal, headers.decodePax(buf));
+	          ? validatePax(headers.decodePax(buf))
+	          : Object.assign({}, this._paxGlobal, validatePax(headers.decodePax(buf)));
 	        break
 	    }
 	  }
@@ -123562,10 +125668,18 @@ function requireExtract$1 () {
 	  }
 
 	  _update () {
+	    if (this._updating) return // the running update picks up any state changes
+	    this._updating = true;
+	    const done = this._consume();
+	    this._updating = false;
+	    if (done) this._continueWrite(null);
+	  }
+
+	  _consume () {
 	    while (this._buffer.buffered > 0 && !this.destroying) {
 	      if (this._missing > 0) {
 	        if (this._stream !== null) {
-	          if (this._consumeStream() === false) return
+	          if (this._consumeStream() === false) return false
 	          continue
 	        }
 
@@ -123581,10 +125695,10 @@ function requireExtract$1 () {
 	      }
 
 	      if (this._buffer.buffered < 512) break
-	      if (this._stream !== null || this._consumeHeader() === false) return
+	      if (this._stream !== null || this._consumeHeader() === false) return false
 	    }
 
-	    this._continueWrite(null);
+	    return true
 	  }
 
 	  _continueWrite (err) {
@@ -123712,6 +125826,15 @@ function requireExtract$1 () {
 
 	function noop () {}
 
+	function validatePax (pax) {
+	  if (hasNull(pax.path) || hasNull(pax.linkpath)) throw new Error('Invalid tar header: pax path contains a null byte.')
+	  return pax
+	}
+
+	function hasNull (str) {
+	  return typeof str === 'string' && str.indexOf('\0') !== -1
+	}
+
 	function overflow (size) {
 	  size &= 511;
 	  return size && 512 - size
@@ -123809,7 +125932,7 @@ function requirePack () {
 	      this._pack._encode(this.header);
 	    }
 
-	    if (this._isVoid) {
+	    if (this._isVoid && !this._isLinkname) {
 	      this._finish();
 	      this._continuePack(null);
 	    }
@@ -125044,332 +127167,8709 @@ var unzip$1 = {};
 
 var binary = {exports: {}};
 
+var isCallable;
+var hasRequiredIsCallable$2;
+
+function requireIsCallable$2 () {
+	if (hasRequiredIsCallable$2) return isCallable;
+	hasRequiredIsCallable$2 = 1;
+
+	var fnToStr = Function.prototype.toString;
+	var reflectApply = typeof Reflect === 'object' && Reflect !== null && Reflect.apply;
+	var badArrayLike;
+	var isCallableMarker;
+	if (typeof reflectApply === 'function' && typeof Object.defineProperty === 'function') {
+		try {
+			badArrayLike = Object.defineProperty({}, 'length', {
+				get: function () {
+					throw isCallableMarker;
+				}
+			});
+			isCallableMarker = {};
+			// eslint-disable-next-line no-throw-literal
+			reflectApply(function () { throw 42; }, null, badArrayLike);
+		} catch (_) {
+			if (_ !== isCallableMarker) {
+				reflectApply = null;
+			}
+		}
+	} else {
+		reflectApply = null;
+	}
+
+	var constructorRegex = /^\s*class\b/;
+	var isES6ClassFn = function isES6ClassFunction(value) {
+		try {
+			var fnStr = fnToStr.call(value);
+			return constructorRegex.test(fnStr);
+		} catch (e) {
+			return false; // not a function
+		}
+	};
+
+	var tryFunctionObject = function tryFunctionToStr(value) {
+		try {
+			if (isES6ClassFn(value)) { return false; }
+			fnToStr.call(value);
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+	var toStr = Object.prototype.toString;
+	var objectClass = '[object Object]';
+	var fnClass = '[object Function]';
+	var genClass = '[object GeneratorFunction]';
+	var ddaClass = '[object HTMLAllCollection]'; // IE 11
+	var ddaClass2 = '[object HTML document.all class]';
+	var ddaClass3 = '[object HTMLCollection]'; // IE 9-10
+	var hasToStringTag = typeof Symbol === 'function' && !!Symbol.toStringTag; // better: use `has-tostringtag`
+
+	var isIE68 = !(0 in [,]); // eslint-disable-line no-sparse-arrays, comma-spacing
+
+	var isDDA = function isDocumentDotAll() { return false; };
+	if (typeof document === 'object') {
+		// Firefox 3 canonicalizes DDA to undefined when it's not accessed directly
+		var all = document.all;
+		if (toStr.call(all) === toStr.call(document.all)) {
+			isDDA = function isDocumentDotAll(value) {
+				/* globals document: false */
+				// in IE 6-8, typeof document.all is "object" and it's truthy
+				if ((isIE68 || !value) && (typeof value === 'undefined' || typeof value === 'object')) {
+					try {
+						var str = toStr.call(value);
+						return (
+							str === ddaClass
+							|| str === ddaClass2
+							|| str === ddaClass3 // opera 12.16
+							|| str === objectClass // IE 6-8
+						) && value('') == null; // eslint-disable-line eqeqeq
+					} catch (e) { /**/ }
+				}
+				return false;
+			};
+		}
+	}
+
+	isCallable = reflectApply
+		? function isCallable(value) {
+			if (isDDA(value)) { return true; }
+			if (!value) { return false; }
+			if (typeof value !== 'function' && typeof value !== 'object') { return false; }
+			try {
+				reflectApply(value, null, badArrayLike);
+			} catch (e) {
+				if (e !== isCallableMarker) { return false; }
+			}
+			return !isES6ClassFn(value) && tryFunctionObject(value);
+		}
+		: function isCallable(value) {
+			if (isDDA(value)) { return true; }
+			if (!value) { return false; }
+			if (typeof value !== 'function' && typeof value !== 'object') { return false; }
+			if (hasToStringTag) { return tryFunctionObject(value); }
+			if (isES6ClassFn(value)) { return false; }
+			var strClass = toStr.call(value);
+			if (strClass !== fnClass && strClass !== genClass && !(/^\[object HTML/).test(strClass)) { return false; }
+			return tryFunctionObject(value);
+		};
+	return isCallable;
+}
+
+var forEach$1;
+var hasRequiredForEach$1;
+
+function requireForEach$1 () {
+	if (hasRequiredForEach$1) return forEach$1;
+	hasRequiredForEach$1 = 1;
+
+	var isCallable = requireIsCallable$2();
+
+	var toStr = Object.prototype.toString;
+	var hasOwnProperty = Object.prototype.hasOwnProperty;
+
+	/** @type {<This, A extends readonly unknown[]>(arr: A, iterator: (this: This | void, value: A[number], index: number, arr: A) => void, receiver: This | undefined) => void} */
+	var forEachArray = function forEachArray(array, iterator, receiver) {
+	    for (var i = 0, len = array.length; i < len; i++) {
+	        if (hasOwnProperty.call(array, i)) {
+	            if (receiver == null) {
+	                iterator(array[i], i, array);
+	            } else {
+	                iterator.call(receiver, array[i], i, array);
+	            }
+	        }
+	    }
+	};
+
+	/** @type {<This, S extends string>(string: S, iterator: (this: This | void, value: S[number], index: number, string: S) => void, receiver: This | undefined) => void} */
+	var forEachString = function forEachString(string, iterator, receiver) {
+	    for (var i = 0, len = string.length; i < len; i++) {
+	        // no such thing as a sparse string.
+	        if (receiver == null) {
+	            iterator(string.charAt(i), i, string);
+	        } else {
+	            iterator.call(receiver, string.charAt(i), i, string);
+	        }
+	    }
+	};
+
+	/** @type {<This, O>(obj: O, iterator: (this: This | void, value: O[keyof O], index: keyof O, obj: O) => void, receiver: This | undefined) => void} */
+	var forEachObject = function forEachObject(object, iterator, receiver) {
+	    for (var k in object) {
+	        if (hasOwnProperty.call(object, k)) {
+	            if (receiver == null) {
+	                iterator(object[k], k, object);
+	            } else {
+	                iterator.call(receiver, object[k], k, object);
+	            }
+	        }
+	    }
+	};
+
+	/** @type {(x: unknown) => x is readonly unknown[]} */
+	function isArray(x) {
+	    return toStr.call(x) === '[object Array]';
+	}
+
+	/** @type {import('.')._internal} */
+	forEach$1 = function forEach(list, iterator, thisArg) {
+	    if (!isCallable(iterator)) {
+	        throw new TypeError('iterator must be a function');
+	    }
+
+	    var receiver;
+	    if (arguments.length >= 3) {
+	        receiver = thisArg;
+	    }
+
+	    if (isArray(list)) {
+	        forEachArray(list, iterator, receiver);
+	    } else if (typeof list === 'string') {
+	        forEachString(list, iterator, receiver);
+	    } else {
+	        forEachObject(list, iterator, receiver);
+	    }
+	};
+	return forEach$1;
+}
+
+var possibleTypedArrayNames;
+var hasRequiredPossibleTypedArrayNames;
+
+function requirePossibleTypedArrayNames () {
+	if (hasRequiredPossibleTypedArrayNames) return possibleTypedArrayNames;
+	hasRequiredPossibleTypedArrayNames = 1;
+
+	/** @type {import('.')} */
+	possibleTypedArrayNames = [
+		'Float16Array',
+		'Float32Array',
+		'Float64Array',
+		'Int8Array',
+		'Int16Array',
+		'Int32Array',
+		'Uint8Array',
+		'Uint8ClampedArray',
+		'Uint16Array',
+		'Uint32Array',
+		'BigInt64Array',
+		'BigUint64Array'
+	];
+	return possibleTypedArrayNames;
+}
+
+var availableTypedArrays;
+var hasRequiredAvailableTypedArrays;
+
+function requireAvailableTypedArrays () {
+	if (hasRequiredAvailableTypedArrays) return availableTypedArrays;
+	hasRequiredAvailableTypedArrays = 1;
+
+	var possibleNames = /*@__PURE__*/ requirePossibleTypedArrayNames();
+
+	var g = typeof globalThis === 'undefined' ? commonjsGlobal : globalThis;
+
+	/** @type {import('.')} */
+	availableTypedArrays = function availableTypedArrays() {
+		var /** @type {ReturnType<typeof availableTypedArrays>} */ out = [];
+		for (var i = 0; i < possibleNames.length; i++) {
+			if (typeof g[possibleNames[i]] === 'function') {
+				// @ts-expect-error
+				out[out.length] = possibleNames[i];
+			}
+		}
+		return out;
+	};
+	return availableTypedArrays;
+}
+
+var callBind = {exports: {}};
+
+var esObjectAtoms;
+var hasRequiredEsObjectAtoms;
+
+function requireEsObjectAtoms () {
+	if (hasRequiredEsObjectAtoms) return esObjectAtoms;
+	hasRequiredEsObjectAtoms = 1;
+
+	/** @type {import('.')} */
+	esObjectAtoms = Object;
+	return esObjectAtoms;
+}
+
+var esErrors;
+var hasRequiredEsErrors;
+
+function requireEsErrors () {
+	if (hasRequiredEsErrors) return esErrors;
+	hasRequiredEsErrors = 1;
+
+	/** @type {import('.')} */
+	esErrors = Error;
+	return esErrors;
+}
+
+var _eval;
+var hasRequired_eval;
+
+function require_eval () {
+	if (hasRequired_eval) return _eval;
+	hasRequired_eval = 1;
+
+	/** @type {import('./eval')} */
+	_eval = EvalError;
+	return _eval;
+}
+
+var range;
+var hasRequiredRange;
+
+function requireRange () {
+	if (hasRequiredRange) return range;
+	hasRequiredRange = 1;
+
+	/** @type {import('./range')} */
+	range = RangeError;
+	return range;
+}
+
+var ref;
+var hasRequiredRef;
+
+function requireRef () {
+	if (hasRequiredRef) return ref;
+	hasRequiredRef = 1;
+
+	/** @type {import('./ref')} */
+	ref = ReferenceError;
+	return ref;
+}
+
+var syntax;
+var hasRequiredSyntax;
+
+function requireSyntax () {
+	if (hasRequiredSyntax) return syntax;
+	hasRequiredSyntax = 1;
+
+	/** @type {import('./syntax')} */
+	syntax = SyntaxError;
+	return syntax;
+}
+
+var type;
+var hasRequiredType;
+
+function requireType () {
+	if (hasRequiredType) return type;
+	hasRequiredType = 1;
+
+	/** @type {import('./type')} */
+	type = TypeError;
+	return type;
+}
+
+var uri;
+var hasRequiredUri;
+
+function requireUri () {
+	if (hasRequiredUri) return uri;
+	hasRequiredUri = 1;
+
+	/** @type {import('./uri')} */
+	uri = URIError;
+	return uri;
+}
+
+var abs;
+var hasRequiredAbs;
+
+function requireAbs () {
+	if (hasRequiredAbs) return abs;
+	hasRequiredAbs = 1;
+
+	/** @type {import('./abs')} */
+	abs = Math.abs;
+	return abs;
+}
+
+var floor$1;
+var hasRequiredFloor$1;
+
+function requireFloor$1 () {
+	if (hasRequiredFloor$1) return floor$1;
+	hasRequiredFloor$1 = 1;
+
+	/** @type {import('./floor')} */
+	floor$1 = Math.floor;
+	return floor$1;
+}
+
+var max;
+var hasRequiredMax;
+
+function requireMax () {
+	if (hasRequiredMax) return max;
+	hasRequiredMax = 1;
+
+	/** @type {import('./max')} */
+	max = Math.max;
+	return max;
+}
+
+var min;
+var hasRequiredMin;
+
+function requireMin () {
+	if (hasRequiredMin) return min;
+	hasRequiredMin = 1;
+
+	/** @type {import('./min')} */
+	min = Math.min;
+	return min;
+}
+
+var pow;
+var hasRequiredPow;
+
+function requirePow () {
+	if (hasRequiredPow) return pow;
+	hasRequiredPow = 1;
+
+	/** @type {import('./pow')} */
+	pow = Math.pow;
+	return pow;
+}
+
+var round;
+var hasRequiredRound;
+
+function requireRound () {
+	if (hasRequiredRound) return round;
+	hasRequiredRound = 1;
+
+	/** @type {import('./round')} */
+	round = Math.round;
+	return round;
+}
+
+var _isNaN$1;
+var hasRequired_isNaN$1;
+
+function require_isNaN$1 () {
+	if (hasRequired_isNaN$1) return _isNaN$1;
+	hasRequired_isNaN$1 = 1;
+
+	/** @type {import('./isNaN')} */
+	_isNaN$1 = Number.isNaN || function isNaN(a) {
+		return a !== a;
+	};
+	return _isNaN$1;
+}
+
+var sign;
+var hasRequiredSign;
+
+function requireSign () {
+	if (hasRequiredSign) return sign;
+	hasRequiredSign = 1;
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+
+	/** @type {import('./sign')} */
+	sign = function sign(number) {
+		if ($isNaN(number) || number === 0) {
+			return number;
+		}
+		return number < 0 ? -1 : 1;
+	};
+	return sign;
+}
+
+var gOPD;
+var hasRequiredGOPD;
+
+function requireGOPD () {
+	if (hasRequiredGOPD) return gOPD;
+	hasRequiredGOPD = 1;
+
+	/** @type {import('./gOPD')} */
+	gOPD = Object.getOwnPropertyDescriptor;
+	return gOPD;
+}
+
+var gopd;
+var hasRequiredGopd;
+
+function requireGopd () {
+	if (hasRequiredGopd) return gopd;
+	hasRequiredGopd = 1;
+
+	/** @type {import('.')} */
+	var $gOPD = requireGOPD();
+
+	if ($gOPD) {
+		try {
+			$gOPD([], 'length');
+		} catch (e) {
+			// IE 8 has a broken gOPD
+			$gOPD = null;
+		}
+	}
+
+	gopd = $gOPD;
+	return gopd;
+}
+
+var esDefineProperty;
+var hasRequiredEsDefineProperty;
+
+function requireEsDefineProperty () {
+	if (hasRequiredEsDefineProperty) return esDefineProperty;
+	hasRequiredEsDefineProperty = 1;
+
+	/** @type {import('.')} */
+	var $defineProperty = Object.defineProperty || false;
+	if ($defineProperty) {
+		try {
+			$defineProperty({}, 'a', { value: 1 });
+		} catch (e) {
+			// IE 8 has a broken defineProperty
+			$defineProperty = false;
+		}
+	}
+
+	esDefineProperty = $defineProperty;
+	return esDefineProperty;
+}
+
+var shams$1;
+var hasRequiredShams$1;
+
+function requireShams$1 () {
+	if (hasRequiredShams$1) return shams$1;
+	hasRequiredShams$1 = 1;
+
+	/** @type {import('./shams')} */
+	/* eslint complexity: [2, 18], max-statements: [2, 33] */
+	shams$1 = function hasSymbols() {
+		if (typeof Symbol !== 'function' || typeof Object.getOwnPropertySymbols !== 'function') { return false; }
+		if (typeof Symbol.iterator === 'symbol') { return true; }
+
+		/** @type {{ [k in symbol]?: unknown }} */
+		var obj = {};
+		var sym = Symbol('test');
+		var symObj = Object(sym);
+		if (typeof sym === 'string') { return false; }
+
+		if (Object.prototype.toString.call(sym) !== '[object Symbol]') { return false; }
+		if (Object.prototype.toString.call(symObj) !== '[object Symbol]') { return false; }
+
+		// temp disabled per https://github.com/ljharb/object.assign/issues/17
+		// if (sym instanceof Symbol) { return false; }
+		// temp disabled per https://github.com/WebReflection/get-own-property-symbols/issues/4
+		// if (!(symObj instanceof Symbol)) { return false; }
+
+		// if (typeof Symbol.prototype.toString !== 'function') { return false; }
+		// if (String(sym) !== Symbol.prototype.toString.call(sym)) { return false; }
+
+		var symVal = 42;
+		obj[sym] = symVal;
+		for (var _ in obj) { return false; } // eslint-disable-line no-restricted-syntax, no-unreachable-loop
+		if (typeof Object.keys === 'function' && Object.keys(obj).length !== 0) { return false; }
+
+		if (typeof Object.getOwnPropertyNames === 'function' && Object.getOwnPropertyNames(obj).length !== 0) { return false; }
+
+		var syms = Object.getOwnPropertySymbols(obj);
+		if (syms.length !== 1 || syms[0] !== sym) { return false; }
+
+		if (!Object.prototype.propertyIsEnumerable.call(obj, sym)) { return false; }
+
+		if (typeof Object.getOwnPropertyDescriptor === 'function') {
+			// eslint-disable-next-line no-extra-parens
+			var descriptor = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(obj, sym));
+			if (descriptor.value !== symVal || descriptor.enumerable !== true) { return false; }
+		}
+
+		return true;
+	};
+	return shams$1;
+}
+
+var hasSymbols;
+var hasRequiredHasSymbols;
+
+function requireHasSymbols () {
+	if (hasRequiredHasSymbols) return hasSymbols;
+	hasRequiredHasSymbols = 1;
+
+	var origSymbol = typeof Symbol !== 'undefined' && Symbol;
+	var hasSymbolSham = requireShams$1();
+
+	/** @type {import('.')} */
+	hasSymbols = function hasNativeSymbols() {
+		if (typeof origSymbol !== 'function') { return false; }
+		if (typeof Symbol !== 'function') { return false; }
+		if (typeof origSymbol('foo') !== 'symbol') { return false; }
+		if (typeof Symbol('bar') !== 'symbol') { return false; }
+
+		return hasSymbolSham();
+	};
+	return hasSymbols;
+}
+
+var Reflect_getPrototypeOf;
+var hasRequiredReflect_getPrototypeOf;
+
+function requireReflect_getPrototypeOf () {
+	if (hasRequiredReflect_getPrototypeOf) return Reflect_getPrototypeOf;
+	hasRequiredReflect_getPrototypeOf = 1;
+
+	/** @type {import('./Reflect.getPrototypeOf')} */
+	Reflect_getPrototypeOf = (typeof Reflect !== 'undefined' && Reflect.getPrototypeOf) || null;
+	return Reflect_getPrototypeOf;
+}
+
+var Object_getPrototypeOf;
+var hasRequiredObject_getPrototypeOf;
+
+function requireObject_getPrototypeOf () {
+	if (hasRequiredObject_getPrototypeOf) return Object_getPrototypeOf;
+	hasRequiredObject_getPrototypeOf = 1;
+
+	var $Object = /*@__PURE__*/ requireEsObjectAtoms();
+
+	/** @type {import('./Object.getPrototypeOf')} */
+	Object_getPrototypeOf = $Object.getPrototypeOf || null;
+	return Object_getPrototypeOf;
+}
+
+var implementation$5;
+var hasRequiredImplementation$5;
+
+function requireImplementation$5 () {
+	if (hasRequiredImplementation$5) return implementation$5;
+	hasRequiredImplementation$5 = 1;
+
+	/* eslint no-invalid-this: 1 */
+
+	var ERROR_MESSAGE = 'Function.prototype.bind called on incompatible ';
+	var toStr = Object.prototype.toString;
+	var max = Math.max;
+	var funcType = '[object Function]';
+
+	var concatty = function concatty(a, b) {
+	    var arr = [];
+
+	    for (var i = 0; i < a.length; i += 1) {
+	        arr[i] = a[i];
+	    }
+	    for (var j = 0; j < b.length; j += 1) {
+	        arr[j + a.length] = b[j];
+	    }
+
+	    return arr;
+	};
+
+	var slicy = function slicy(arrLike, offset) {
+	    var arr = [];
+	    for (var i = offset, j = 0; i < arrLike.length; i += 1, j += 1) {
+	        arr[j] = arrLike[i];
+	    }
+	    return arr;
+	};
+
+	var joiny = function (arr, joiner) {
+	    var str = '';
+	    for (var i = 0; i < arr.length; i += 1) {
+	        str += arr[i];
+	        if (i + 1 < arr.length) {
+	            str += joiner;
+	        }
+	    }
+	    return str;
+	};
+
+	implementation$5 = function bind(that) {
+	    var target = this;
+	    if (typeof target !== 'function' || toStr.apply(target) !== funcType) {
+	        throw new TypeError(ERROR_MESSAGE + target);
+	    }
+	    var args = slicy(arguments, 1);
+
+	    var bound;
+	    var binder = function () {
+	        if (this instanceof bound) {
+	            var result = target.apply(
+	                this,
+	                concatty(args, arguments)
+	            );
+	            if (Object(result) === result) {
+	                return result;
+	            }
+	            return this;
+	        }
+	        return target.apply(
+	            that,
+	            concatty(args, arguments)
+	        );
+
+	    };
+
+	    var boundLength = max(0, target.length - args.length);
+	    var boundArgs = [];
+	    for (var i = 0; i < boundLength; i++) {
+	        boundArgs[i] = '$' + i;
+	    }
+
+	    bound = Function('binder', 'return function (' + joiny(boundArgs, ',') + '){ return binder.apply(this,arguments); }')(binder);
+
+	    if (target.prototype) {
+	        var Empty = function Empty() {};
+	        Empty.prototype = target.prototype;
+	        bound.prototype = new Empty();
+	        Empty.prototype = null;
+	    }
+
+	    return bound;
+	};
+	return implementation$5;
+}
+
+var functionBind;
+var hasRequiredFunctionBind;
+
+function requireFunctionBind () {
+	if (hasRequiredFunctionBind) return functionBind;
+	hasRequiredFunctionBind = 1;
+
+	var implementation = requireImplementation$5();
+
+	functionBind = Function.prototype.bind || implementation;
+	return functionBind;
+}
+
+var functionCall;
+var hasRequiredFunctionCall;
+
+function requireFunctionCall () {
+	if (hasRequiredFunctionCall) return functionCall;
+	hasRequiredFunctionCall = 1;
+
+	/** @type {import('./functionCall')} */
+	functionCall = Function.prototype.call;
+	return functionCall;
+}
+
+var functionApply;
+var hasRequiredFunctionApply;
+
+function requireFunctionApply () {
+	if (hasRequiredFunctionApply) return functionApply;
+	hasRequiredFunctionApply = 1;
+
+	/** @type {import('./functionApply')} */
+	functionApply = Function.prototype.apply;
+	return functionApply;
+}
+
+var reflectApply;
+var hasRequiredReflectApply;
+
+function requireReflectApply () {
+	if (hasRequiredReflectApply) return reflectApply;
+	hasRequiredReflectApply = 1;
+
+	/** @type {import('./reflectApply')} */
+	reflectApply = typeof Reflect !== 'undefined' && Reflect && Reflect.apply;
+	return reflectApply;
+}
+
+var actualApply;
+var hasRequiredActualApply;
+
+function requireActualApply () {
+	if (hasRequiredActualApply) return actualApply;
+	hasRequiredActualApply = 1;
+
+	var bind = requireFunctionBind();
+
+	var $apply = requireFunctionApply();
+	var $call = requireFunctionCall();
+	var $reflectApply = requireReflectApply();
+
+	/** @type {import('./actualApply')} */
+	actualApply = $reflectApply || bind.call($call, $apply);
+	return actualApply;
+}
+
+var callBindApplyHelpers;
+var hasRequiredCallBindApplyHelpers;
+
+function requireCallBindApplyHelpers () {
+	if (hasRequiredCallBindApplyHelpers) return callBindApplyHelpers;
+	hasRequiredCallBindApplyHelpers = 1;
+
+	var bind = requireFunctionBind();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var $call = requireFunctionCall();
+	var $actualApply = requireActualApply();
+
+	/** @type {(args: [Function, thisArg?: unknown, ...args: unknown[]]) => Function} TODO FIXME, find a way to use import('.') */
+	callBindApplyHelpers = function callBindBasic(args) {
+		if (args.length < 1 || typeof args[0] !== 'function') {
+			throw new $TypeError('a function is required');
+		}
+		return $actualApply(bind, $call, args);
+	};
+	return callBindApplyHelpers;
+}
+
+var get;
+var hasRequiredGet$1;
+
+function requireGet$1 () {
+	if (hasRequiredGet$1) return get;
+	hasRequiredGet$1 = 1;
+
+	var callBind = requireCallBindApplyHelpers();
+	var gOPD = /*@__PURE__*/ requireGopd();
+
+	var hasProtoAccessor;
+	try {
+		// eslint-disable-next-line no-extra-parens, no-proto
+		hasProtoAccessor = /** @type {{ __proto__?: typeof Array.prototype }} */ ([]).__proto__ === Array.prototype;
+	} catch (e) {
+		if (!e || typeof e !== 'object' || !('code' in e) || e.code !== 'ERR_PROTO_ACCESS') {
+			throw e;
+		}
+	}
+
+	// eslint-disable-next-line no-extra-parens
+	var desc = !!hasProtoAccessor && gOPD && gOPD(Object.prototype, /** @type {keyof typeof Object.prototype} */ ('__proto__'));
+
+	var $Object = Object;
+	var $getPrototypeOf = $Object.getPrototypeOf;
+
+	/** @type {import('./get')} */
+	get = desc && typeof desc.get === 'function'
+		? callBind([desc.get])
+		: typeof $getPrototypeOf === 'function'
+			? /** @type {import('./get')} */ function getDunder(value) {
+				// eslint-disable-next-line eqeqeq
+				return $getPrototypeOf(value == null ? value : $Object(value));
+			}
+			: false;
+	return get;
+}
+
+var getProto;
+var hasRequiredGetProto;
+
+function requireGetProto () {
+	if (hasRequiredGetProto) return getProto;
+	hasRequiredGetProto = 1;
+
+	var reflectGetProto = requireReflect_getPrototypeOf();
+	var originalGetProto = requireObject_getPrototypeOf();
+
+	var getDunderProto = /*@__PURE__*/ requireGet$1();
+
+	/** @type {import('.')} */
+	getProto = reflectGetProto
+		? function getProto(O) {
+			// @ts-expect-error TS can't narrow inside a closure, for some reason
+			return reflectGetProto(O);
+		}
+		: originalGetProto
+			? function getProto(O) {
+				if (!O || (typeof O !== 'object' && typeof O !== 'function')) {
+					throw new TypeError('getProto: not an object');
+				}
+				// @ts-expect-error TS can't narrow inside a closure, for some reason
+				return originalGetProto(O);
+			}
+			: getDunderProto
+				? function getProto(O) {
+					// @ts-expect-error TS can't narrow inside a closure, for some reason
+					return getDunderProto(O);
+				}
+				: null;
+	return getProto;
+}
+
+var hasown;
+var hasRequiredHasown;
+
+function requireHasown () {
+	if (hasRequiredHasown) return hasown;
+	hasRequiredHasown = 1;
+
+	var call = Function.prototype.call;
+	var $hasOwn = Object.prototype.hasOwnProperty;
+	var bind = requireFunctionBind();
+
+	/** @type {import('.')} */
+	hasown = bind.call(call, $hasOwn);
+	return hasown;
+}
+
+var getIntrinsic;
+var hasRequiredGetIntrinsic$1;
+
+function requireGetIntrinsic$1 () {
+	if (hasRequiredGetIntrinsic$1) return getIntrinsic;
+	hasRequiredGetIntrinsic$1 = 1;
+
+	var undefined$1;
+
+	var $Object = /*@__PURE__*/ requireEsObjectAtoms();
+
+	var $Error = /*@__PURE__*/ requireEsErrors();
+	var $EvalError = /*@__PURE__*/ require_eval();
+	var $RangeError = /*@__PURE__*/ requireRange();
+	var $ReferenceError = /*@__PURE__*/ requireRef();
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $URIError = /*@__PURE__*/ requireUri();
+
+	var abs = requireAbs();
+	var floor = requireFloor$1();
+	var max = /*@__PURE__*/ requireMax();
+	var min = /*@__PURE__*/ requireMin();
+	var pow = /*@__PURE__*/ requirePow();
+	var round = /*@__PURE__*/ requireRound();
+	var sign = /*@__PURE__*/ requireSign();
+
+	var $Function = Function;
+
+	// eslint-disable-next-line consistent-return
+	var getEvalledConstructor = function (expressionSyntax) {
+		try {
+			return $Function('"use strict"; return (' + expressionSyntax + ').constructor;')();
+		} catch (e) {}
+	};
+
+	var $gOPD = /*@__PURE__*/ requireGopd();
+	var $defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+	var throwTypeError = function () {
+		throw new $TypeError();
+	};
+	var ThrowTypeError = $gOPD
+		? (function () {
+			try {
+				// eslint-disable-next-line no-unused-expressions, no-caller, no-restricted-properties
+				arguments.callee; // IE 8 does not throw here
+				return throwTypeError;
+			} catch (calleeThrows) {
+				try {
+					// IE 8 throws on Object.getOwnPropertyDescriptor(arguments, '')
+					return $gOPD(arguments, 'callee').get;
+				} catch (gOPDthrows) {
+					return throwTypeError;
+				}
+			}
+		}())
+		: throwTypeError;
+
+	var hasSymbols = requireHasSymbols()();
+
+	var getProto = requireGetProto();
+	var $ObjectGPO = requireObject_getPrototypeOf();
+	var $ReflectGPO = requireReflect_getPrototypeOf();
+
+	var $apply = requireFunctionApply();
+	var $call = requireFunctionCall();
+
+	var needsEval = {};
+
+	var TypedArray = typeof Uint8Array === 'undefined' || !getProto ? undefined$1 : getProto(Uint8Array);
+
+	var INTRINSICS = {
+		__proto__: null,
+		'%AggregateError%': typeof AggregateError === 'undefined' ? undefined$1 : AggregateError,
+		'%Array%': Array,
+		'%ArrayBuffer%': typeof ArrayBuffer === 'undefined' ? undefined$1 : ArrayBuffer,
+		'%ArrayIteratorPrototype%': hasSymbols && getProto ? getProto([][Symbol.iterator]()) : undefined$1,
+		'%AsyncFromSyncIteratorPrototype%': undefined$1,
+		'%AsyncFunction%': needsEval,
+		'%AsyncGenerator%': needsEval,
+		'%AsyncGeneratorFunction%': needsEval,
+		'%AsyncIteratorPrototype%': needsEval,
+		'%Atomics%': typeof Atomics === 'undefined' ? undefined$1 : Atomics,
+		'%BigInt%': typeof BigInt === 'undefined' ? undefined$1 : BigInt,
+		'%BigInt64Array%': typeof BigInt64Array === 'undefined' ? undefined$1 : BigInt64Array,
+		'%BigUint64Array%': typeof BigUint64Array === 'undefined' ? undefined$1 : BigUint64Array,
+		'%Boolean%': Boolean,
+		'%DataView%': typeof DataView === 'undefined' ? undefined$1 : DataView,
+		'%Date%': Date,
+		'%decodeURI%': decodeURI,
+		'%decodeURIComponent%': decodeURIComponent,
+		'%encodeURI%': encodeURI,
+		'%encodeURIComponent%': encodeURIComponent,
+		'%Error%': $Error,
+		'%eval%': eval, // eslint-disable-line no-eval
+		'%EvalError%': $EvalError,
+		'%Float16Array%': typeof Float16Array === 'undefined' ? undefined$1 : Float16Array,
+		'%Float32Array%': typeof Float32Array === 'undefined' ? undefined$1 : Float32Array,
+		'%Float64Array%': typeof Float64Array === 'undefined' ? undefined$1 : Float64Array,
+		'%FinalizationRegistry%': typeof FinalizationRegistry === 'undefined' ? undefined$1 : FinalizationRegistry,
+		'%Function%': $Function,
+		'%GeneratorFunction%': needsEval,
+		'%Int8Array%': typeof Int8Array === 'undefined' ? undefined$1 : Int8Array,
+		'%Int16Array%': typeof Int16Array === 'undefined' ? undefined$1 : Int16Array,
+		'%Int32Array%': typeof Int32Array === 'undefined' ? undefined$1 : Int32Array,
+		'%isFinite%': isFinite,
+		'%isNaN%': isNaN,
+		'%IteratorPrototype%': hasSymbols && getProto ? getProto(getProto([][Symbol.iterator]())) : undefined$1,
+		'%JSON%': typeof JSON === 'object' ? JSON : undefined$1,
+		'%Map%': typeof Map === 'undefined' ? undefined$1 : Map,
+		'%MapIteratorPrototype%': typeof Map === 'undefined' || !hasSymbols || !getProto ? undefined$1 : getProto(new Map()[Symbol.iterator]()),
+		'%Math%': Math,
+		'%Number%': Number,
+		'%Object%': $Object,
+		'%Object.getOwnPropertyDescriptor%': $gOPD,
+		'%parseFloat%': parseFloat,
+		'%parseInt%': parseInt,
+		'%Promise%': typeof Promise === 'undefined' ? undefined$1 : Promise,
+		'%Proxy%': typeof Proxy === 'undefined' ? undefined$1 : Proxy,
+		'%RangeError%': $RangeError,
+		'%ReferenceError%': $ReferenceError,
+		'%Reflect%': typeof Reflect === 'undefined' ? undefined$1 : Reflect,
+		'%RegExp%': RegExp,
+		'%Set%': typeof Set === 'undefined' ? undefined$1 : Set,
+		'%SetIteratorPrototype%': typeof Set === 'undefined' || !hasSymbols || !getProto ? undefined$1 : getProto(new Set()[Symbol.iterator]()),
+		'%SharedArrayBuffer%': typeof SharedArrayBuffer === 'undefined' ? undefined$1 : SharedArrayBuffer,
+		'%String%': String,
+		'%StringIteratorPrototype%': hasSymbols && getProto ? getProto(''[Symbol.iterator]()) : undefined$1,
+		'%Symbol%': hasSymbols ? Symbol : undefined$1,
+		'%SyntaxError%': $SyntaxError,
+		'%ThrowTypeError%': ThrowTypeError,
+		'%TypedArray%': TypedArray,
+		'%TypeError%': $TypeError,
+		'%Uint8Array%': typeof Uint8Array === 'undefined' ? undefined$1 : Uint8Array,
+		'%Uint8ClampedArray%': typeof Uint8ClampedArray === 'undefined' ? undefined$1 : Uint8ClampedArray,
+		'%Uint16Array%': typeof Uint16Array === 'undefined' ? undefined$1 : Uint16Array,
+		'%Uint32Array%': typeof Uint32Array === 'undefined' ? undefined$1 : Uint32Array,
+		'%URIError%': $URIError,
+		'%WeakMap%': typeof WeakMap === 'undefined' ? undefined$1 : WeakMap,
+		'%WeakRef%': typeof WeakRef === 'undefined' ? undefined$1 : WeakRef,
+		'%WeakSet%': typeof WeakSet === 'undefined' ? undefined$1 : WeakSet,
+
+		'%Function.prototype.call%': $call,
+		'%Function.prototype.apply%': $apply,
+		'%Object.defineProperty%': $defineProperty,
+		'%Object.getPrototypeOf%': $ObjectGPO,
+		'%Math.abs%': abs,
+		'%Math.floor%': floor,
+		'%Math.max%': max,
+		'%Math.min%': min,
+		'%Math.pow%': pow,
+		'%Math.round%': round,
+		'%Math.sign%': sign,
+		'%Reflect.getPrototypeOf%': $ReflectGPO
+	};
+
+	if (getProto) {
+		try {
+			null.error; // eslint-disable-line no-unused-expressions
+		} catch (e) {
+			// https://github.com/tc39/proposal-shadowrealm/pull/384#issuecomment-1364264229
+			var errorProto = getProto(getProto(e));
+			INTRINSICS['%Error.prototype%'] = errorProto;
+		}
+	}
+
+	var doEval = function doEval(name) {
+		var value;
+		if (name === '%AsyncFunction%') {
+			value = getEvalledConstructor('async function () {}');
+		} else if (name === '%GeneratorFunction%') {
+			value = getEvalledConstructor('function* () {}');
+		} else if (name === '%AsyncGeneratorFunction%') {
+			value = getEvalledConstructor('async function* () {}');
+		} else if (name === '%AsyncGenerator%') {
+			var fn = doEval('%AsyncGeneratorFunction%');
+			if (fn) {
+				value = fn.prototype;
+			}
+		} else if (name === '%AsyncIteratorPrototype%') {
+			var gen = doEval('%AsyncGenerator%');
+			if (gen && getProto) {
+				value = getProto(gen.prototype);
+			}
+		}
+
+		INTRINSICS[name] = value;
+
+		return value;
+	};
+
+	var LEGACY_ALIASES = {
+		__proto__: null,
+		'%ArrayBufferPrototype%': ['ArrayBuffer', 'prototype'],
+		'%ArrayPrototype%': ['Array', 'prototype'],
+		'%ArrayProto_entries%': ['Array', 'prototype', 'entries'],
+		'%ArrayProto_forEach%': ['Array', 'prototype', 'forEach'],
+		'%ArrayProto_keys%': ['Array', 'prototype', 'keys'],
+		'%ArrayProto_values%': ['Array', 'prototype', 'values'],
+		'%AsyncFunctionPrototype%': ['AsyncFunction', 'prototype'],
+		'%AsyncGenerator%': ['AsyncGeneratorFunction', 'prototype'],
+		'%AsyncGeneratorPrototype%': ['AsyncGeneratorFunction', 'prototype', 'prototype'],
+		'%BooleanPrototype%': ['Boolean', 'prototype'],
+		'%DataViewPrototype%': ['DataView', 'prototype'],
+		'%DatePrototype%': ['Date', 'prototype'],
+		'%ErrorPrototype%': ['Error', 'prototype'],
+		'%EvalErrorPrototype%': ['EvalError', 'prototype'],
+		'%Float32ArrayPrototype%': ['Float32Array', 'prototype'],
+		'%Float64ArrayPrototype%': ['Float64Array', 'prototype'],
+		'%FunctionPrototype%': ['Function', 'prototype'],
+		'%Generator%': ['GeneratorFunction', 'prototype'],
+		'%GeneratorPrototype%': ['GeneratorFunction', 'prototype', 'prototype'],
+		'%Int8ArrayPrototype%': ['Int8Array', 'prototype'],
+		'%Int16ArrayPrototype%': ['Int16Array', 'prototype'],
+		'%Int32ArrayPrototype%': ['Int32Array', 'prototype'],
+		'%JSONParse%': ['JSON', 'parse'],
+		'%JSONStringify%': ['JSON', 'stringify'],
+		'%MapPrototype%': ['Map', 'prototype'],
+		'%NumberPrototype%': ['Number', 'prototype'],
+		'%ObjectPrototype%': ['Object', 'prototype'],
+		'%ObjProto_toString%': ['Object', 'prototype', 'toString'],
+		'%ObjProto_valueOf%': ['Object', 'prototype', 'valueOf'],
+		'%PromisePrototype%': ['Promise', 'prototype'],
+		'%PromiseProto_then%': ['Promise', 'prototype', 'then'],
+		'%Promise_all%': ['Promise', 'all'],
+		'%Promise_reject%': ['Promise', 'reject'],
+		'%Promise_resolve%': ['Promise', 'resolve'],
+		'%RangeErrorPrototype%': ['RangeError', 'prototype'],
+		'%ReferenceErrorPrototype%': ['ReferenceError', 'prototype'],
+		'%RegExpPrototype%': ['RegExp', 'prototype'],
+		'%SetPrototype%': ['Set', 'prototype'],
+		'%SharedArrayBufferPrototype%': ['SharedArrayBuffer', 'prototype'],
+		'%StringPrototype%': ['String', 'prototype'],
+		'%SymbolPrototype%': ['Symbol', 'prototype'],
+		'%SyntaxErrorPrototype%': ['SyntaxError', 'prototype'],
+		'%TypedArrayPrototype%': ['TypedArray', 'prototype'],
+		'%TypeErrorPrototype%': ['TypeError', 'prototype'],
+		'%Uint8ArrayPrototype%': ['Uint8Array', 'prototype'],
+		'%Uint8ClampedArrayPrototype%': ['Uint8ClampedArray', 'prototype'],
+		'%Uint16ArrayPrototype%': ['Uint16Array', 'prototype'],
+		'%Uint32ArrayPrototype%': ['Uint32Array', 'prototype'],
+		'%URIErrorPrototype%': ['URIError', 'prototype'],
+		'%WeakMapPrototype%': ['WeakMap', 'prototype'],
+		'%WeakSetPrototype%': ['WeakSet', 'prototype']
+	};
+
+	var bind = requireFunctionBind();
+	var hasOwn = /*@__PURE__*/ requireHasown();
+	var $concat = bind.call($call, Array.prototype.concat);
+	var $spliceApply = bind.call($apply, Array.prototype.splice);
+	var $replace = bind.call($call, String.prototype.replace);
+	var $strSlice = bind.call($call, String.prototype.slice);
+	var $exec = bind.call($call, RegExp.prototype.exec);
+
+	/* adapted from https://github.com/lodash/lodash/blob/4.17.15/dist/lodash.js#L6735-L6744 */
+	var rePropName = /[^%.[\]]+|\[(?:(-?\d+(?:\.\d+)?)|(["'])((?:(?!\2)[^\\]|\\.)*?)\2)\]|(?=(?:\.|\[\])(?:\.|\[\]|%$))/g;
+	var reEscapeChar = /\\(\\)?/g; /** Used to match backslashes in property paths. */
+	var stringToPath = function stringToPath(string) {
+		var first = $strSlice(string, 0, 1);
+		var last = $strSlice(string, -1);
+		if (first === '%' && last !== '%') {
+			throw new $SyntaxError('invalid intrinsic syntax, expected closing `%`');
+		} else if (last === '%' && first !== '%') {
+			throw new $SyntaxError('invalid intrinsic syntax, expected opening `%`');
+		}
+		var result = [];
+		$replace(string, rePropName, function (match, number, quote, subString) {
+			result[result.length] = quote ? $replace(subString, reEscapeChar, '$1') : number || match;
+		});
+		return result;
+	};
+	/* end adaptation */
+
+	var getBaseIntrinsic = function getBaseIntrinsic(name, allowMissing) {
+		var intrinsicName = name;
+		var alias;
+		if (hasOwn(LEGACY_ALIASES, intrinsicName)) {
+			alias = LEGACY_ALIASES[intrinsicName];
+			intrinsicName = '%' + alias[0] + '%';
+		}
+
+		if (hasOwn(INTRINSICS, intrinsicName)) {
+			var value = INTRINSICS[intrinsicName];
+			if (value === needsEval) {
+				value = doEval(intrinsicName);
+			}
+			if (typeof value === 'undefined' && !allowMissing) {
+				throw new $TypeError('intrinsic ' + name + ' exists, but is not available. Please file an issue!');
+			}
+
+			return {
+				alias: alias,
+				name: intrinsicName,
+				value: value
+			};
+		}
+
+		throw new $SyntaxError('intrinsic ' + name + ' does not exist!');
+	};
+
+	getIntrinsic = function GetIntrinsic(name, allowMissing) {
+		if (typeof name !== 'string' || name.length === 0) {
+			throw new $TypeError('intrinsic name must be a non-empty string');
+		}
+		if (arguments.length > 1 && typeof allowMissing !== 'boolean') {
+			throw new $TypeError('"allowMissing" argument must be a boolean');
+		}
+
+		if ($exec(/^%?[^%]*%?$/, name) === null) {
+			throw new $SyntaxError('`%` may not be present anywhere but at the beginning and end of the intrinsic name');
+		}
+		var parts = stringToPath(name);
+		var intrinsicBaseName = parts.length > 0 ? parts[0] : '';
+
+		var intrinsic = getBaseIntrinsic('%' + intrinsicBaseName + '%', allowMissing);
+		var intrinsicRealName = intrinsic.name;
+		var value = intrinsic.value;
+		var skipFurtherCaching = false;
+
+		var alias = intrinsic.alias;
+		if (alias) {
+			intrinsicBaseName = alias[0];
+			$spliceApply(parts, $concat([0, 1], alias));
+		}
+
+		for (var i = 1, isOwn = true; i < parts.length; i += 1) {
+			var part = parts[i];
+			var first = $strSlice(part, 0, 1);
+			var last = $strSlice(part, -1);
+			if (
+				(
+					(first === '"' || first === "'" || first === '`')
+					|| (last === '"' || last === "'" || last === '`')
+				)
+				&& first !== last
+			) {
+				throw new $SyntaxError('property names with quotes must have matching quotes');
+			}
+			if (part === 'constructor' || !isOwn) {
+				skipFurtherCaching = true;
+			}
+
+			intrinsicBaseName += '.' + part;
+			intrinsicRealName = '%' + intrinsicBaseName + '%';
+
+			if (hasOwn(INTRINSICS, intrinsicRealName)) {
+				value = INTRINSICS[intrinsicRealName];
+			} else if (value != null) {
+				if (!(part in value)) {
+					if (!allowMissing) {
+						throw new $TypeError('base intrinsic for ' + name + ' exists, but the property is not available.');
+					}
+					return void undefined$1;
+				}
+				if ($gOPD && (i + 1) >= parts.length) {
+					var desc = $gOPD(value, part);
+					isOwn = !!desc;
+
+					// By convention, when a data property is converted to an accessor
+					// property to emulate a data property that does not suffer from
+					// the override mistake, that accessor's getter is marked with
+					// an `originalValue` property. Here, when we detect this, we
+					// uphold the illusion by pretending to see that original data
+					// property, i.e., returning the value rather than the getter
+					// itself.
+					if (isOwn && 'get' in desc && !('originalValue' in desc.get)) {
+						value = desc.get;
+					} else {
+						value = value[part];
+					}
+				} else {
+					isOwn = hasOwn(value, part);
+					value = value[part];
+				}
+
+				if (isOwn && !skipFurtherCaching) {
+					INTRINSICS[intrinsicRealName] = value;
+				}
+			}
+		}
+		return value;
+	};
+	return getIntrinsic;
+}
+
+var defineDataProperty;
+var hasRequiredDefineDataProperty;
+
+function requireDefineDataProperty () {
+	if (hasRequiredDefineDataProperty) return defineDataProperty;
+	hasRequiredDefineDataProperty = 1;
+
+	var $defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var gopd = /*@__PURE__*/ requireGopd();
+
+	/** @type {import('.')} */
+	defineDataProperty = function defineDataProperty(
+		obj,
+		property,
+		value
+	) {
+		if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) {
+			throw new $TypeError('`obj` must be an object or a function`');
+		}
+		if (typeof property !== 'string' && typeof property !== 'symbol') {
+			throw new $TypeError('`property` must be a string or a symbol`');
+		}
+		if (arguments.length > 3 && typeof arguments[3] !== 'boolean' && arguments[3] !== null) {
+			throw new $TypeError('`nonEnumerable`, if provided, must be a boolean or null');
+		}
+		if (arguments.length > 4 && typeof arguments[4] !== 'boolean' && arguments[4] !== null) {
+			throw new $TypeError('`nonWritable`, if provided, must be a boolean or null');
+		}
+		if (arguments.length > 5 && typeof arguments[5] !== 'boolean' && arguments[5] !== null) {
+			throw new $TypeError('`nonConfigurable`, if provided, must be a boolean or null');
+		}
+		if (arguments.length > 6 && typeof arguments[6] !== 'boolean') {
+			throw new $TypeError('`loose`, if provided, must be a boolean');
+		}
+
+		var nonEnumerable = arguments.length > 3 ? arguments[3] : null;
+		var nonWritable = arguments.length > 4 ? arguments[4] : null;
+		var nonConfigurable = arguments.length > 5 ? arguments[5] : null;
+		var loose = arguments.length > 6 ? arguments[6] : false;
+
+		/* @type {false | TypedPropertyDescriptor<unknown>} */
+		var desc = !!gopd && gopd(obj, property);
+
+		if ($defineProperty) {
+			$defineProperty(obj, property, {
+				configurable: nonConfigurable === null && desc ? desc.configurable : !nonConfigurable,
+				enumerable: nonEnumerable === null && desc ? desc.enumerable : !nonEnumerable,
+				value: value,
+				writable: nonWritable === null && desc ? desc.writable : !nonWritable
+			});
+		} else if (loose || (!nonEnumerable && !nonWritable && !nonConfigurable)) {
+			// must fall back to [[Set]], and was not explicitly asked to make non-enumerable, non-writable, or non-configurable
+			obj[property] = value; // eslint-disable-line no-param-reassign
+		} else {
+			throw new $SyntaxError('This environment does not support defining a property as non-configurable, non-writable, or non-enumerable.');
+		}
+	};
+	return defineDataProperty;
+}
+
+var hasPropertyDescriptors_1;
+var hasRequiredHasPropertyDescriptors;
+
+function requireHasPropertyDescriptors () {
+	if (hasRequiredHasPropertyDescriptors) return hasPropertyDescriptors_1;
+	hasRequiredHasPropertyDescriptors = 1;
+
+	var $defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+	var hasPropertyDescriptors = function hasPropertyDescriptors() {
+		return !!$defineProperty;
+	};
+
+	hasPropertyDescriptors.hasArrayLengthDefineBug = function hasArrayLengthDefineBug() {
+		// node v0.6 has a bug where array lengths can be Set but not Defined
+		if (!$defineProperty) {
+			return null;
+		}
+		try {
+			return $defineProperty([], 'length', { value: 1 }).length !== 1;
+		} catch (e) {
+			// In Firefox 4-22, defining length on an array throws an exception.
+			return true;
+		}
+	};
+
+	hasPropertyDescriptors_1 = hasPropertyDescriptors;
+	return hasPropertyDescriptors_1;
+}
+
+var setFunctionLength;
+var hasRequiredSetFunctionLength;
+
+function requireSetFunctionLength () {
+	if (hasRequiredSetFunctionLength) return setFunctionLength;
+	hasRequiredSetFunctionLength = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	var define = /*@__PURE__*/ requireDefineDataProperty();
+	var hasDescriptors = /*@__PURE__*/ requireHasPropertyDescriptors()();
+	var gOPD = /*@__PURE__*/ requireGopd();
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $floor = GetIntrinsic('%Math.floor%');
+
+	/** @type {import('.')} */
+	setFunctionLength = function setFunctionLength(fn, length) {
+		if (typeof fn !== 'function') {
+			throw new $TypeError('`fn` is not a function');
+		}
+		if (typeof length !== 'number' || length < 0 || length > 0xFFFFFFFF || $floor(length) !== length) {
+			throw new $TypeError('`length` must be a positive 32-bit integer');
+		}
+
+		var loose = arguments.length > 2 && !!arguments[2];
+
+		var functionLengthIsConfigurable = true;
+		var functionLengthIsWritable = true;
+		if ('length' in fn && gOPD) {
+			var desc = gOPD(fn, 'length');
+			if (desc && !desc.configurable) {
+				functionLengthIsConfigurable = false;
+			}
+			if (desc && !desc.writable) {
+				functionLengthIsWritable = false;
+			}
+		}
+
+		if (functionLengthIsConfigurable || functionLengthIsWritable || !loose) {
+			if (hasDescriptors) {
+				define(/** @type {Parameters<define>[0]} */ (fn), 'length', length, true, true);
+			} else {
+				define(/** @type {Parameters<define>[0]} */ (fn), 'length', length);
+			}
+		}
+		return fn;
+	};
+	return setFunctionLength;
+}
+
+var applyBind;
+var hasRequiredApplyBind;
+
+function requireApplyBind () {
+	if (hasRequiredApplyBind) return applyBind;
+	hasRequiredApplyBind = 1;
+
+	var bind = requireFunctionBind();
+	var $apply = requireFunctionApply();
+	var actualApply = requireActualApply();
+
+	/** @type {import('./applyBind')} */
+	applyBind = function applyBind() {
+		return actualApply(bind, $apply, arguments);
+	};
+	return applyBind;
+}
+
+var hasRequiredCallBind;
+
+function requireCallBind () {
+	if (hasRequiredCallBind) return callBind.exports;
+	hasRequiredCallBind = 1;
+	(function (module) {
+
+		var setFunctionLength = /*@__PURE__*/ requireSetFunctionLength();
+
+		var $defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+		var callBindBasic = requireCallBindApplyHelpers();
+		var applyBind = requireApplyBind();
+
+		module.exports = function callBind(originalFunction) {
+			var func = callBindBasic(arguments);
+			var adjustedLength = 1 + originalFunction.length - (arguments.length - 1);
+			return setFunctionLength(
+				func,
+				adjustedLength > 0 ? adjustedLength : 0,
+				true
+			);
+		};
+
+		if ($defineProperty) {
+			$defineProperty(module.exports, 'apply', { value: applyBind });
+		} else {
+			module.exports.apply = applyBind;
+		} 
+	} (callBind));
+	return callBind.exports;
+}
+
+var callBound;
+var hasRequiredCallBound;
+
+function requireCallBound () {
+	if (hasRequiredCallBound) return callBound;
+	hasRequiredCallBound = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var callBindBasic = requireCallBindApplyHelpers();
+
+	/** @type {(thisArg: string, searchString: string, position?: number) => number} */
+	var $indexOf = callBindBasic([GetIntrinsic('%String.prototype.indexOf%')]);
+
+	/** @type {import('.')} */
+	callBound = function callBoundIntrinsic(name, allowMissing) {
+		/* eslint no-extra-parens: 0 */
+
+		var intrinsic = /** @type {(this: unknown, ...args: unknown[]) => unknown} */ (GetIntrinsic(name, !!allowMissing));
+		if (typeof intrinsic === 'function' && $indexOf(name, '.prototype.') > -1) {
+			return callBindBasic(/** @type {const} */ ([intrinsic]));
+		}
+		return intrinsic;
+	};
+	return callBound;
+}
+
+var shams;
+var hasRequiredShams;
+
+function requireShams () {
+	if (hasRequiredShams) return shams;
+	hasRequiredShams = 1;
+
+	var hasSymbols = requireShams$1();
+
+	/** @type {import('.')} */
+	shams = function hasToStringTagShams() {
+		return hasSymbols() && !!Symbol.toStringTag;
+	};
+	return shams;
+}
+
+var whichTypedArray_1;
+var hasRequiredWhichTypedArray;
+
+function requireWhichTypedArray () {
+	if (hasRequiredWhichTypedArray) return whichTypedArray_1;
+	hasRequiredWhichTypedArray = 1;
+
+	var forEach = requireForEach$1();
+	var availableTypedArrays = /*@__PURE__*/ requireAvailableTypedArrays();
+	var callBind = requireCallBind();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var gOPD = /*@__PURE__*/ requireGopd();
+	var getProto = requireGetProto();
+
+	var $toString = callBound('Object.prototype.toString');
+	var hasToStringTag = requireShams()();
+
+	var g = typeof globalThis === 'undefined' ? commonjsGlobal : globalThis;
+	var typedArrays = availableTypedArrays();
+
+	var $slice = callBound('String.prototype.slice');
+
+	/** @import { BoundSet, BoundSlice, Cache, Getter } from './types' */
+	/** @import { TypedArrayName } from '.' */
+
+	/** @type {<T = unknown>(array: readonly T[], value: unknown) => number} */
+	var $indexOf = callBound('Array.prototype.indexOf', true) || function indexOf(array, value) {
+		for (var i = 0; i < array.length; i += 1) {
+			if (array[i] === value) {
+				return i;
+			}
+		}
+		return -1;
+	};
+
+	/** @type {Cache} */
+	var cache = { __proto__: null };
+	if (hasToStringTag && gOPD && getProto) {
+		forEach(typedArrays, function (typedArray) {
+			var arr = new g[typedArray]();
+			if (Symbol.toStringTag in arr && getProto) {
+				var proto = getProto(arr);
+				// @ts-expect-error TS won't narrow inside a closure
+				var descriptor = gOPD(proto, Symbol.toStringTag);
+				if (!descriptor && proto) {
+					var superProto = getProto(proto);
+					// @ts-expect-error TS won't narrow inside a closure
+					descriptor = gOPD(superProto, Symbol.toStringTag);
+				}
+				if (descriptor && descriptor.get) {
+					var bound = callBind(descriptor.get);
+					cache[
+						/** @type {`$${TypedArrayName}`} */
+						('$' + typedArray)
+					] = bound;
+				}
+			}
+		});
+	} else {
+		forEach(typedArrays, function (typedArray) {
+			var arr = new g[typedArray]();
+			var fn = arr.slice || arr.set;
+			if (fn) {
+				var bound = /** @type {typeof BoundSlice | typeof BoundSet} */ (
+					// @ts-expect-error TODO FIXME
+					callBind(fn)
+				);
+				cache[
+					/** @type {`$${TypedArrayName}`} */
+					('$' + typedArray)
+				] = bound;
+			}
+		});
+	}
+
+	/** @type {(value: object) => false | TypedArrayName} */
+	function tryTypedArrays(value) {
+		/** @type {ReturnType<typeof tryTypedArrays>} */ var found = false;
+		forEach(
+			/** @type {Record<`$${TypedArrayName}`, Getter>} */ (cache),
+			/** @param {Getter} getter @param {`$${TypedArrayName}`} typedArray */
+			function (getter, typedArray) {
+				if (!found) {
+					try {
+						// @ts-expect-error a throw is fine here
+						if ('$' + getter(value) === typedArray) {
+							found = /** @type {TypedArrayName} */ ($slice(typedArray, 1));
+						}
+					} catch (e) { /**/ }
+				}
+			}
+		);
+		return found;
+	}
+
+	/** @type {(value: object) => false | TypedArrayName} */
+	function trySlices(value) {
+		/** @type {ReturnType<typeof trySlices>} */ var found = false;
+		forEach(
+			/** @type {Record<`$${TypedArrayName}`, Getter>} */(cache),
+			/** @param {Getter} getter @param {`$${TypedArrayName}`} name */ function (getter, name) {
+				if (!found) {
+					try {
+						// @ts-expect-error a throw is fine here
+						getter(value);
+						found = /** @type {TypedArrayName} */ ($slice(name, 1));
+					} catch (e) { /**/ }
+				}
+			}
+		);
+		return found;
+	}
+
+	/** @type {(tag: unknown) => tag is typeof typedArrays[number]} */
+	function isTATag(tag) {
+		return $indexOf(typedArrays, tag) > -1;
+	}
+
+	/** @type {(value: unknown) => ReturnType<typeof import('.')>} */
+	function whichTypedArray(value) {
+		if (!value || typeof value !== 'object') {
+			return false;
+		}
+		if (!hasToStringTag) {
+			var tag = $slice($toString(value), 8, -1);
+			if (isTATag(tag)) {
+				return tag;
+			}
+			if (tag !== 'Object') {
+				return false;
+			}
+			// node < 0.6 hits here on real Typed Arrays
+			return trySlices(value);
+		}
+		if (!gOPD) { return null; } // unknown engine
+		return tryTypedArrays(value);
+	}
+
+	whichTypedArray_1 = whichTypedArray;
+	return whichTypedArray_1;
+}
+
+var isArguments;
+var hasRequiredIsArguments;
+
+function requireIsArguments () {
+	if (hasRequiredIsArguments) return isArguments;
+	hasRequiredIsArguments = 1;
+
+	var toStr = Object.prototype.toString;
+
+	isArguments = function isArguments(value) {
+		var str = toStr.call(value);
+		var isArgs = str === '[object Arguments]';
+		if (!isArgs) {
+			isArgs = str !== '[object Array]' &&
+				value !== null &&
+				typeof value === 'object' &&
+				typeof value.length === 'number' &&
+				value.length >= 0 &&
+				toStr.call(value.callee) === '[object Function]';
+		}
+		return isArgs;
+	};
+	return isArguments;
+}
+
+var implementation$4;
+var hasRequiredImplementation$4;
+
+function requireImplementation$4 () {
+	if (hasRequiredImplementation$4) return implementation$4;
+	hasRequiredImplementation$4 = 1;
+
+	var keysShim;
+	if (!Object.keys) {
+		// modified from https://github.com/es-shims/es5-shim
+		var has = Object.prototype.hasOwnProperty;
+		var toStr = Object.prototype.toString;
+		var isArgs = requireIsArguments(); // eslint-disable-line global-require
+		var isEnumerable = Object.prototype.propertyIsEnumerable;
+		var hasDontEnumBug = !isEnumerable.call({ toString: null }, 'toString');
+		var hasProtoEnumBug = isEnumerable.call(function () {}, 'prototype');
+		var dontEnums = [
+			'toString',
+			'toLocaleString',
+			'valueOf',
+			'hasOwnProperty',
+			'isPrototypeOf',
+			'propertyIsEnumerable',
+			'constructor'
+		];
+		var equalsConstructorPrototype = function (o) {
+			var ctor = o.constructor;
+			return ctor && ctor.prototype === o;
+		};
+		var excludedKeys = {
+			$applicationCache: true,
+			$console: true,
+			$external: true,
+			$frame: true,
+			$frameElement: true,
+			$frames: true,
+			$innerHeight: true,
+			$innerWidth: true,
+			$onmozfullscreenchange: true,
+			$onmozfullscreenerror: true,
+			$outerHeight: true,
+			$outerWidth: true,
+			$pageXOffset: true,
+			$pageYOffset: true,
+			$parent: true,
+			$scrollLeft: true,
+			$scrollTop: true,
+			$scrollX: true,
+			$scrollY: true,
+			$self: true,
+			$webkitIndexedDB: true,
+			$webkitStorageInfo: true,
+			$window: true
+		};
+		var hasAutomationEqualityBug = (function () {
+			/* global window */
+			if (typeof window === 'undefined') { return false; }
+			for (var k in window) {
+				try {
+					if (!excludedKeys['$' + k] && has.call(window, k) && window[k] !== null && typeof window[k] === 'object') {
+						try {
+							equalsConstructorPrototype(window[k]);
+						} catch (e) {
+							return true;
+						}
+					}
+				} catch (e) {
+					return true;
+				}
+			}
+			return false;
+		}());
+		var equalsConstructorPrototypeIfNotBuggy = function (o) {
+			/* global window */
+			if (typeof window === 'undefined' || !hasAutomationEqualityBug) {
+				return equalsConstructorPrototype(o);
+			}
+			try {
+				return equalsConstructorPrototype(o);
+			} catch (e) {
+				return false;
+			}
+		};
+
+		keysShim = function keys(object) {
+			var isObject = object !== null && typeof object === 'object';
+			var isFunction = toStr.call(object) === '[object Function]';
+			var isArguments = isArgs(object);
+			var isString = isObject && toStr.call(object) === '[object String]';
+			var theKeys = [];
+
+			if (!isObject && !isFunction && !isArguments) {
+				throw new TypeError('Object.keys called on a non-object');
+			}
+
+			var skipProto = hasProtoEnumBug && isFunction;
+			if (isString && object.length > 0 && !has.call(object, 0)) {
+				for (var i = 0; i < object.length; ++i) {
+					theKeys.push(String(i));
+				}
+			}
+
+			if (isArguments && object.length > 0) {
+				for (var j = 0; j < object.length; ++j) {
+					theKeys.push(String(j));
+				}
+			} else {
+				for (var name in object) {
+					if (!(skipProto && name === 'prototype') && has.call(object, name)) {
+						theKeys.push(String(name));
+					}
+				}
+			}
+
+			if (hasDontEnumBug) {
+				var skipConstructor = equalsConstructorPrototypeIfNotBuggy(object);
+
+				for (var k = 0; k < dontEnums.length; ++k) {
+					if (!(skipConstructor && dontEnums[k] === 'constructor') && has.call(object, dontEnums[k])) {
+						theKeys.push(dontEnums[k]);
+					}
+				}
+			}
+			return theKeys;
+		};
+	}
+	implementation$4 = keysShim;
+	return implementation$4;
+}
+
+var objectKeys;
+var hasRequiredObjectKeys;
+
+function requireObjectKeys () {
+	if (hasRequiredObjectKeys) return objectKeys;
+	hasRequiredObjectKeys = 1;
+
+	var slice = Array.prototype.slice;
+	var isArgs = requireIsArguments();
+
+	var origKeys = Object.keys;
+	var keysShim = origKeys ? function keys(o) { return origKeys(o); } : requireImplementation$4();
+
+	var originalKeys = Object.keys;
+
+	keysShim.shim = function shimObjectKeys() {
+		if (Object.keys) {
+			var keysWorksWithArguments = (function () {
+				// Safari 5.0 bug
+				var args = Object.keys(arguments);
+				return args && args.length === arguments.length;
+			}(1, 2));
+			if (!keysWorksWithArguments) {
+				Object.keys = function keys(object) { // eslint-disable-line func-name-matching
+					if (isArgs(object)) {
+						return originalKeys(slice.call(object));
+					}
+					return originalKeys(object);
+				};
+			}
+		} else {
+			Object.keys = keysShim;
+		}
+		return Object.keys || keysShim;
+	};
+
+	objectKeys = keysShim;
+	return objectKeys;
+}
+
+var defineProperties_1;
+var hasRequiredDefineProperties;
+
+function requireDefineProperties () {
+	if (hasRequiredDefineProperties) return defineProperties_1;
+	hasRequiredDefineProperties = 1;
+
+	var keys = requireObjectKeys();
+	var hasSymbols = typeof Symbol === 'function' && typeof Symbol('foo') === 'symbol';
+
+	var toStr = Object.prototype.toString;
+	var concat = Array.prototype.concat;
+	var defineDataProperty = /*@__PURE__*/ requireDefineDataProperty();
+
+	var isFunction = function (fn) {
+		return typeof fn === 'function' && toStr.call(fn) === '[object Function]';
+	};
+
+	var supportsDescriptors = /*@__PURE__*/ requireHasPropertyDescriptors()();
+
+	var defineProperty = function (object, name, value, predicate) {
+		if (name in object) {
+			if (predicate === true) {
+				if (object[name] === value) {
+					return;
+				}
+			} else if (!isFunction(predicate) || !predicate()) {
+				return;
+			}
+		}
+
+		if (supportsDescriptors) {
+			defineDataProperty(object, name, value, true);
+		} else {
+			defineDataProperty(object, name, value);
+		}
+	};
+
+	var defineProperties = function (object, map) {
+		var predicates = arguments.length > 2 ? arguments[2] : {};
+		var props = keys(map);
+		if (hasSymbols) {
+			props = concat.call(props, Object.getOwnPropertySymbols(map));
+		}
+		for (var i = 0; i < props.length; i += 1) {
+			defineProperty(object, props[i], map[props[i]], predicates[props[i]]);
+		}
+	};
+
+	defineProperties.supportsDescriptors = !!supportsDescriptors;
+
+	defineProperties_1 = defineProperties;
+	return defineProperties_1;
+}
+
+var util_inspect;
+var hasRequiredUtil_inspect;
+
+function requireUtil_inspect () {
+	if (hasRequiredUtil_inspect) return util_inspect;
+	hasRequiredUtil_inspect = 1;
+	util_inspect = require$$0$3.inspect;
+	return util_inspect;
+}
+
+/*
+ * generated by `npm run generate:string-width`; do not edit.
+ * display widths of code points, as computed by node's ICU-based `getStringWidth`, for Unicode 17.0.
+ * every code point not in a range has width 1. each comma-separated range is: its width, then (in base 36) the gap since the previous range ended, a dot, and its length minus 1.
+ */
+
+var stringWidthRanges;
+var hasRequiredStringWidthRanges;
+
+function requireStringWidthRanges () {
+	if (hasRequiredStringWidthRanges) return stringWidthRanges;
+	hasRequiredStringWidthRanges = 1;
+	var $join = Array.prototype.join;
+
+	stringWidthRanges = $join.call([
+	    '00.v,02n.w,0gw.33,07n.6,07b.18,01.0,01.1,01.1,01.0,01k.5,0a.a,01.0,01a.k,0g.0,02t.7,01.5,02.1,01.3,',
+	    '0x.0,01.0,0u.q,02j.a,01m.8,09.0,0o.3,01.8,01.2,01.4,017.2,01g.1,05.8,016.1k,01j.0,01.0,04.7,04.0,',
+	    '03.6,0a.1,0t.0,01m.0,04.3,08.0,0k.1,0q.0,02.1,01l.0,04.1,04.1,02.2,03.0,0u.1,03.0,0b.1,01l.0,04.4,',
+	    '01.1,04.0,0k.1,0m.5,01.0,01m.0,02.0,01.3,08.0,07.1,0b.1,0u.0,01p.0,0c.0,01e.0,03.0,01j.0,01.2,05.2,',
+	    '01.3,07.1,0b.1,0t.0,01m.0,02.0,06.0,05.1,0k.1,0s.1,01l.1,04.3,08.0,0k.1,0t.0,020.0,07.2,01.0,02i.0,',
+	    '02.6,0c.7,02q.0,02.8,0b.6,021.1,0r.0,01.0,01.0,01j.d,01.4,01.1,05.a,01.z,09.0,02u.3,01.5,01.1,02.1,',
+	    '0p.1,04.2,0g.3,0d.0,02.1,06.0,0f.0,22q.2n,0e5.2,0qa.2,0t.1,0u.1,0u.1,01s.1,01.6,08.0,02.a,09.0,',
+	    '019.4,039.1,0y.0,03a.2,04.1,09.0,06.2,063.1,02.0,01m.0,01.6,01.0,01.0,02.7,06.9,02.0,01c.19,02.b,',
+	    '0k.3,01c.0,01.4,01.0,05.0,014.8,0c.1,0w.3,02.1,01.2,01k.0,01.1,03.0,01.2,01m.7,02.1,048.2,01.c,01.6,',
+	    '04.0,06.0,03.1,05i.1r,0ej.4,0q.4,01d.4,01.9,02o.w,2fd.1,2d.1,25a.3,23.0,22.0,2eh.1,2l.1,2q.7,2g.b,',
+	    '217.0,2a.5,23.0,2d.0,28.1,2h.1,25.1,28.0,25.0,2l.0,27.1,21.0,24.0,22.0,27.0,24.1,2s.0,2z.0,21.0,',
+	    '24.2,21.0,21p.2,2o.0,2e.0,2nv.1,21f.0,24.0,0bd.2,03x.0,02o.v,23k.p,21.2g,2c.5x,2q.26,22.2d,22.2u,',
+	    '25.16,21.2l,21.2d,29.1b,21.13,28.mkc,23.1i,0bs.3,01.9,0w.1,028.1,07k.0,03.0,04.0,0p.1,05.0,047.1,',
+	    '0q.h,0d.0,012.7,0p.a,2e.s,03.2,01c.0,02.3,02.1,013.0,01v.5,02.1,02.1,0c.0,08.0,01b.0,01f.0,01.2,',
+	    '02.1,05.1,01.0,016.1,08.0,06m.0,02.0,04.0,2i.8mb,26l8.e7,0u.0,0kh.f,20.9,06.f,20.y,21.i,21.3,043.0,',
+	    '21.2n,23j.6,0i.2,0e9.0,06a.0,045.4,01ae.2,01.1,05.3,014.2,04.0,04l.1,0fx.3,01t.4,08t.1,025.5,01y.a,',
+	    '01d.3,03f.0,01i.e,015.0,02.1,0a.2,01d.3,02.1,02.0,04.0,0a.0,01e.2,010.4,01.7,01q.0,0c.1,01g.8,0a.3,',
+	    '02.0,02n.2,02.0,01.1,06.0,02.0,04d.0,03.7,0l.1,01l.1,03.0,011.6,03.4,01y.5,0d.0,01.0,01.0,0e.1,',
+	    '02d.7,02.2,01.0,0n.0,02c.5,01.0,04.1,01.1,06m.3,06.1,01.1,0r.1,02d.7,02.0,01.1,02y.0,01.0,02.5,01.0,',
+	    '02t.0,01.0,02.3,01.4,077.8,01.1,074.1,01.0,04.0,040.3,02.1,04.0,0w.9,014.5,02.3,08.0,09.5,02.2,',
+	    '01a.c,01.1,05i.0,01.2,01.0,05l.6,01.5,01.0,02a.l,02.6,01.1,01.1,03e.5,03.0,01.1,01.6,01.0,020.1,',
+	    '03.0,01.0,09n.1,0b.1,01g.4,05.0,01.0,0n.0,0445.g,06.e,08ug.b,03.2,01xc.4,01n.6,0t4.0,01r.3,225.4,',
+	    '2b.6,29.5p1,215.v,22p.36,26pp.3,21.6,21.1,21.82,2f.0,2t.2,22.0,2e.3,28.az,01wh.1,01.3,03mk.19,02.m,',
+	    '2ev.1,30.4,02.2,09.f,02.6,0u.3,2d.1,30.3,03l.2,257.2e,29.m,01ah.1i,04.1d,08.0,0e.0,0m.4,01.e,011s.6,',
+	    '01.g,02.6,01.1,01.4,02s.0,04g.6,0af.0,01p.3,0e4.3,072.1,06r.0,02.0,07.1,05.0,0d6.6,031.6,21bt.0,',
+	    '25m.0,25a.0,22.9,223.s,2d.17,24.8,27.1,2e.5,24a.w,2c.8,21.1x,21.l,2c.16,24.4,2c.g,23.0,23.1y,21.0,',
+	    '21.56,22.1q,2d.3,21.n,2i.0,2q.1,2d.0,22e.2c,21c.1x,26.0,23.2,22.3,23.3,2b.1,27.8,26b.b,24.0,27v.1a,',
+	    '21.9,21.54,234.c,23.a,23.1k,21.0,24.f,22.b,24.9,2zr.1ekd,22.1ekd,0e1oj.0,0u.2n,03k.6n'
+	], '');
+	return stringWidthRanges;
+}
+
+var stringWidth;
+var hasRequiredStringWidth;
+
+function requireStringWidth () {
+	if (hasRequiredStringWidth) return stringWidth;
+	hasRequiredStringWidth = 1;
+	var $charCodeAt = String.prototype.charCodeAt;
+	var $indexOf = String.prototype.indexOf;
+	var $normalize = String.prototype.normalize;
+	var $slice = String.prototype.slice;
+	var $split = String.prototype.split;
+	var $floor = Math.floor;
+	var $parseInt = parseInt;
+
+	var ranges = requireStringWidthRanges();
+
+	var starts = [];
+	var ends = [];
+	var widths = [];
+	var tokens = $split.call(ranges, ',');
+	var previousEnd = -1;
+	for (var t = 0; t < tokens.length; t++) {
+	    var dot = $indexOf.call(tokens[t], '.');
+	    starts[t] = previousEnd + 1 + $parseInt($slice.call(tokens[t], 1, dot), 36);
+	    previousEnd = starts[t] + $parseInt($slice.call(tokens[t], dot + 1), 36);
+	    ends[t] = previousEnd;
+	    widths[t] = Number($slice.call(tokens[t], 0, 1));
+	}
+
+	function codePointWidth(code) {
+	    var low = 0;
+	    var high = starts.length - 1;
+	    while (low <= high) {
+	        var mid = $floor((low + high) / 2);
+	        if (code < starts[mid]) {
+	            high = mid - 1;
+	        } else if (code > ends[mid]) {
+	            low = mid + 1;
+	        } else {
+	            return widths[mid];
+	        }
+	    }
+	    return 1;
+	}
+
+	function unicodeWidth(str) {
+	    var width = 0;
+	    for (var i = 0; i < str.length; i++) {
+	        var code = $charCodeAt.call(str, i);
+	        if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+	            var next = $charCodeAt.call(str, i + 1);
+	            if (next >= 0xDC00 && next <= 0xDFFF) {
+	                code = ((code - 0xD800) * 0x400) + (next - 0xDC00) + 0x10000;
+	                i += 1;
+	            }
+	        }
+	        width += codePointWidth(code);
+	    }
+	    return width;
+	}
+
+	// like node, only the part of the string after its first non-ASCII character is NFC-normalized and looked up
+	stringWidth = function getStringWidth(str) {
+	    var width = 0;
+	    for (var i = 0; i < str.length; i++) {
+	        var code = $charCodeAt.call(str, i);
+	        if (code >= 127) {
+	            var rest = $slice.call(str, i);
+	            return width + unicodeWidth($normalize ? $normalize.call(rest, 'NFC') : rest);
+	        }
+	        width += code >= 32 ? 1 : 0;
+	    }
+	    return width;
+	};
+	return stringWidth;
+}
+
+var objectInspect;
+var hasRequiredObjectInspect;
+
+function requireObjectInspect () {
+	if (hasRequiredObjectInspect) return objectInspect;
+	hasRequiredObjectInspect = 1;
+	var hasMap = typeof Map === 'function' && Map.prototype;
+	var mapSizeDescriptor = Object.getOwnPropertyDescriptor && hasMap ? Object.getOwnPropertyDescriptor(Map.prototype, 'size') : null;
+	var mapSize = hasMap && mapSizeDescriptor && typeof mapSizeDescriptor.get === 'function' ? mapSizeDescriptor.get : null;
+	var mapForEach = hasMap && Map.prototype.forEach;
+	var mapEntries = hasMap && Map.prototype.entries;
+	var hasSet = typeof Set === 'function' && Set.prototype;
+	var setSizeDescriptor = Object.getOwnPropertyDescriptor && hasSet ? Object.getOwnPropertyDescriptor(Set.prototype, 'size') : null;
+	var setSize = hasSet && setSizeDescriptor && typeof setSizeDescriptor.get === 'function' ? setSizeDescriptor.get : null;
+	var setForEach = hasSet && Set.prototype.forEach;
+	var setValues = hasSet && Set.prototype.values;
+	var hasWeakMap = typeof WeakMap === 'function' && WeakMap.prototype;
+	var weakMapHas = hasWeakMap ? WeakMap.prototype.has : null;
+	var hasWeakSet = typeof WeakSet === 'function' && WeakSet.prototype;
+	var weakSetHas = hasWeakSet ? WeakSet.prototype.has : null;
+	var hasWeakRef = typeof WeakRef === 'function' && WeakRef.prototype;
+	var weakRefDeref = hasWeakRef ? WeakRef.prototype.deref : null;
+	var booleanValueOf = Boolean.prototype.valueOf;
+	var objectToString = Object.prototype.toString;
+	var functionToString = Function.prototype.toString;
+	var $match = String.prototype.match;
+	var $slice = String.prototype.slice;
+	var $replace = String.prototype.replace;
+	var $toUpperCase = String.prototype.toUpperCase;
+	var $toLowerCase = String.prototype.toLowerCase;
+	var $test = RegExp.prototype.test;
+	var $concat = Array.prototype.concat;
+	var $join = Array.prototype.join;
+	var $arrSlice = Array.prototype.slice;
+	var $floor = Math.floor;
+	var $max = Math.max;
+	var $min = Math.min;
+	var $round = Math.round;
+	var $sqrt = Math.sqrt;
+	var bigIntValueOf = typeof BigInt === 'function' ? BigInt.prototype.valueOf : null;
+	var gOPS = Object.getOwnPropertySymbols;
+	var symToString = typeof Symbol === 'function' && typeof Symbol.iterator === 'symbol' ? Symbol.prototype.toString : null;
+	var hasShammedSymbols = typeof Symbol === 'function' && typeof Symbol.iterator === 'object';
+	// ie, `has-tostringtag/shams
+	var toStringTag = typeof Symbol === 'function'
+	    && Symbol.toStringTag
+	    && (
+	        hasShammedSymbols
+	            ? typeof Symbol.toStringTag === 'object'
+	            : typeof Symbol.toStringTag === 'symbol'
+	    )
+	    ? Symbol.toStringTag
+	    : null;
+	var isEnumerable = Object.prototype.propertyIsEnumerable;
+
+	var gPO = (typeof Reflect === 'function' ? Reflect.getPrototypeOf : Object.getPrototypeOf) || (
+	    [].__proto__ === Array.prototype // eslint-disable-line no-proto
+	        ? function (O) {
+	            return O.__proto__; // eslint-disable-line no-proto
+	        }
+	        : null
+	);
+
+	var mapIteratorNext = mapEntries && gPO ? gPO(mapEntries.call(new Map())).next : null;
+	var setIteratorNext = setValues && gPO ? gPO(setValues.call(new Set())).next : null;
+
+	// TODO: replace with `which-typed-array`, and `call-bound` for `TypedArray.prototype.length`
+	/* global Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array */
+	var typedArrayProto = typeof Uint8Array === 'function' && gPO ? gPO(Uint8Array.prototype) : null;
+	var typedArrayTag = typedArrayProto && toStringTag ? getterOf(typedArrayProto, toStringTag) : null;
+	var typedArrayLength = typedArrayProto ? getterOf(typedArrayProto, 'length') : null;
+	var typedArrayToString = /^\[object (?:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float16|Float32|Float64|BigInt64|BigUint64)Array\]$/;
+	var typedArrayLengths = { __proto__: null };
+	if (!typedArrayLength) {
+	    var TypedArrays = [
+	        typeof Int8Array === 'function' && Int8Array,
+	        typeof Uint8Array === 'function' && Uint8Array,
+	        typeof Uint8ClampedArray === 'function' && Uint8ClampedArray,
+	        typeof Int16Array === 'function' && Int16Array,
+	        typeof Uint16Array === 'function' && Uint16Array,
+	        typeof Int32Array === 'function' && Int32Array,
+	        typeof Uint32Array === 'function' && Uint32Array,
+	        typeof Float32Array === 'function' && Float32Array,
+	        typeof Float64Array === 'function' && Float64Array
+	    ];
+	    for (var ta = 0; ta < TypedArrays.length; ta++) {
+	        var TypedArray = TypedArrays[ta];
+	        var lengthGetter = TypedArray && getterOf(TypedArray.prototype, 'length');
+	        if (lengthGetter) {
+	            typedArrayLengths[toStr(new TypedArray(0))] = lengthGetter;
+	        }
+	    }
+	}
+
+	function addNumericSeparator(num, str) {
+	    if (
+	        num === Infinity
+	        || num === -Infinity
+	        || num !== num
+	        || (num && num > -1e3 && num < 1000)
+	        || $test.call(/e/, str)
+	    ) {
+	        return str;
+	    }
+	    var sepRegex = /[0-9](?=(?:[0-9]{3})+(?![0-9]))/g;
+	    if (typeof num === 'number') {
+	        var int = num < 0 ? -$floor(-num) : $floor(num); // trunc(num)
+	        if (int !== num) {
+	            var intStr = String(int);
+	            var dec = $slice.call(str, intStr.length + 1);
+	            return $replace.call(intStr, sepRegex, '$&_') + '.' + $replace.call($replace.call(dec, /([0-9]{3})/g, '$&_'), /_$/, '');
+	        }
+	    }
+	    return $replace.call(str, sepRegex, '$&_');
+	}
+
+	var utilInspect = requireUtil_inspect();
+	var getStringWidth = requireStringWidth();
+	var inspectCustom = utilInspect.custom;
+	var inspectSymbol = isSymbol(inspectCustom) ? inspectCustom : null;
+
+	var quotes = {
+	    __proto__: null,
+	    'double': '"',
+	    single: "'"
+	};
+	var quoteREs = {
+	    __proto__: null,
+	    'double': /(["\\])/g,
+	    single: /(['\\])/g
+	};
+
+	objectInspect = function inspect_(obj, options, depth, seen, breakState) { // eslint-disable-line max-params
+	    var opts = options || {};
+
+	    if (has(opts, 'quoteStyle') && !has(quotes, opts.quoteStyle)) {
+	        throw new TypeError('option "quoteStyle" must be "single" or "double"');
+	    }
+	    if (
+	        has(opts, 'maxStringLength') && (typeof opts.maxStringLength === 'number'
+	            ? opts.maxStringLength < 0 && opts.maxStringLength !== Infinity
+	            : opts.maxStringLength !== null
+	        )
+	    ) {
+	        throw new TypeError('option "maxStringLength", if provided, must be a non-negative integer, Infinity, or `null`');
+	    }
+	    if (
+	        has(opts, 'maxCollectionLength')
+	        && opts.maxCollectionLength !== null
+	        && opts.maxCollectionLength !== Infinity
+	        && !(
+	            typeof opts.maxCollectionLength === 'number'
+	            && opts.maxCollectionLength >= 0
+	            && $floor(opts.maxCollectionLength) === opts.maxCollectionLength
+	        )
+	    ) {
+	        throw new TypeError('option "maxCollectionLength", if provided, must be a non-negative integer, Infinity, or `null`');
+	    }
+	    var maxCollectionLength = typeof opts.maxCollectionLength === 'number' ? opts.maxCollectionLength : Infinity;
+	    var customInspect = has(opts, 'customInspect') ? opts.customInspect : true;
+	    if (typeof customInspect !== 'boolean' && customInspect !== 'symbol') {
+	        throw new TypeError('option "customInspect", if provided, must be `true`, `false`, or `\'symbol\'`');
+	    }
+
+	    if (
+	        has(opts, 'indent')
+	        && opts.indent !== null
+	        && opts.indent !== '\t'
+	        && !(parseInt(opts.indent, 10) === opts.indent && opts.indent > 0)
+	    ) {
+	        throw new TypeError('option "indent" must be "\\t", an integer > 0, or `null`');
+	    }
+	    if (has(opts, 'numericSeparator') && typeof opts.numericSeparator !== 'boolean') {
+	        throw new TypeError('option "numericSeparator", if provided, must be `true` or `false`');
+	    }
+	    var numericSeparator = opts.numericSeparator;
+	    if (has(opts, 'multilineStrings') && typeof opts.multilineStrings !== 'boolean') {
+	        throw new TypeError('option "multilineStrings", if provided, must be `true` or `false`');
+	    }
+
+	    var hasBreakLength = has(opts, 'breakLength');
+	    if (
+	        hasBreakLength
+	        && opts.breakLength !== Infinity
+	        && (
+	            typeof opts.breakLength !== 'number'
+	            || opts.breakLength < 0
+	            || parseInt(opts.breakLength, 10) !== opts.breakLength
+	        )
+	    ) {
+	        throw new TypeError('option "breakLength", if provided, must be a non-negative integer or `Infinity`');
+	    }
+
+	    if (typeof obj === 'undefined') {
+	        return 'undefined';
+	    }
+	    if (obj === null) {
+	        return 'null';
+	    }
+	    if (typeof obj === 'boolean') {
+	        return obj ? 'true' : 'false';
+	    }
+
+	    if (typeof obj === 'string') {
+	        return inspectString(obj, opts);
+	    }
+	    if (typeof obj === 'number') {
+	        if (obj === 0) {
+	            return Infinity / obj > 0 ? '0' : '-0';
+	        }
+	        var str = String(obj);
+	        return numericSeparator ? addNumericSeparator(obj, str) : str;
+	    }
+	    if (typeof obj === 'bigint') {
+	        var bigIntStr = String(obj) + 'n';
+	        return numericSeparator ? addNumericSeparator(obj, bigIntStr) : bigIntStr;
+	    }
+
+	    var maxDepth = typeof opts.depth === 'undefined' ? 5 : opts.depth;
+	    if (typeof depth === 'undefined') { depth = 0; }
+	    if (depth >= maxDepth && maxDepth > 0 && typeof obj === 'object') {
+	        return isArray(obj) ? '[Array]' : '[Object]';
+	    }
+
+	    var indent = getIndent(hasBreakLength && (typeof opts.indent === 'undefined' || opts.indent === null) ? { indent: 2 } : opts, depth);
+	    var layout = hasBreakLength ? {
+	        breakLength: opts.breakLength,
+	        depth: depth,
+	        indent: indent,
+	        maxCollectionLength: maxCollectionLength,
+	        state: breakState || { currentDepth: depth }
+	    } : null;
+
+	    if (typeof seen === 'undefined') {
+	        seen = [];
+	    } else if (indexOf(seen, obj) >= 0) {
+	        return '[Circular]';
+	    }
+
+	    function inspect(value, from, noIndent) {
+	        var nextSeen = seen;
+	        if (from) {
+	            nextSeen = $arrSlice.call(seen);
+	            nextSeen.push(from);
+	        }
+	        if (noIndent && !layout) {
+	            var newOpts = {
+	                depth: opts.depth
+	            };
+	            if (has(opts, 'quoteStyle')) {
+	                newOpts.quoteStyle = opts.quoteStyle;
+	            }
+	            if (has(opts, 'maxCollectionLength')) {
+	                newOpts.maxCollectionLength = opts.maxCollectionLength;
+	            }
+	            return inspect_(value, newOpts, depth + 1, nextSeen);
+	        }
+	        return inspect_(value, opts, depth + 1, nextSeen, layout ? layout.state : breakState);
+	    }
+
+	    // like `util.inspect`, track the depth of the most recently entered non-empty object, so a container only fits on one line when few levels are nested below it
+	    function enter() {
+	        if (layout) {
+	            var previousDepth = layout.state.currentDepth;
+	            layout.state.currentDepth = depth;
+	            return previousDepth;
+	        }
+	        return null;
+	    }
+	    function leaveIfEmpty(entries, previousDepth) {
+	        if (layout && entries.length === 0) {
+	            layout.state.currentDepth = previousDepth;
+	        }
+	    }
+
+	    if (typeof obj === 'function' && !isRegExp(obj)) { // in older engines, regexes are callable
+	        var name = nameOf(obj);
+	        var fnDepth = enter();
+	        var keys = arrObjKeys(obj, inspect);
+	        leaveIfEmpty(keys, fnDepth);
+	        if (layout && keys.length > 0) {
+	            return breakLines(keys, bracesOf('{', '}', '[Function' + (name ? ': ' + name : ' (anonymous)') + ']', ' '), layout);
+	        }
+	        return '[Function' + (name ? ': ' + name : ' (anonymous)') + ']' + (keys.length > 0 ? ' { ' + $join.call(keys, ', ') + ' }' : '');
+	    }
+	    if (isSymbol(obj)) {
+	        var symString = hasShammedSymbols ? $replace.call(String(obj), /^(Symbol\(.*\))_[^)]*$/, '$1') : symToString.call(obj);
+	        return typeof obj === 'object' && !hasShammedSymbols ? markBoxed(symString) : symString;
+	    }
+	    if (isElement(obj)) {
+	        var s = '<' + $toLowerCase.call(String(obj.nodeName));
+	        var attrs = obj.attributes || [];
+	        for (var i = 0; i < attrs.length; i++) {
+	            s += ' ' + attrs[i].name + '=' + wrapQuotes(quote(attrs[i].value), 'double', opts);
+	        }
+	        s += '>';
+	        if (obj.childNodes && obj.childNodes.length) { s += '...'; }
+	        s += '</' + $toLowerCase.call(String(obj.nodeName)) + '>';
+	        return s;
+	    }
+	    if (isArray(obj)) {
+	        if (obj.length === 0) { return '[]'; }
+	        enter();
+	        var xs = arrObjKeys(obj, inspect, maxCollectionLength);
+	        if (layout) {
+	            return breakLines(xs, bracesOf('[', ']', '', ' '), layout, obj);
+	        }
+	        if (indent && !singleLineValues(xs)) {
+	            return '[' + indentedJoin(xs, indent) + ']';
+	        }
+	        return '[ ' + $join.call(xs, ', ') + ' ]';
+	    }
+	    if (isError(obj)) {
+	        var errorDepth = enter();
+	        var parts = arrObjKeys(obj, inspect);
+	        if (!('cause' in Error.prototype) && 'cause' in obj && !isEnumerable.call(obj, 'cause')) {
+	            parts = $concat.call(['[cause]: ' + inspect(obj.cause)], parts);
+	        }
+	        leaveIfEmpty(parts, errorDepth);
+	        if (parts.length === 0) { return '[' + String(obj) + ']'; }
+	        if (layout) {
+	            return breakLines(parts, bracesOf('{ [' + String(obj) + ']', '}', '', ' '), layout);
+	        }
+	        return '{ [' + String(obj) + '] ' + $join.call(parts, ', ') + ' }';
+	    }
+	    if (typeof obj === 'object' && customInspect) {
+	        if (inspectSymbol && typeof obj[inspectSymbol] === 'function' && utilInspect) {
+	            return utilInspect(obj, { depth: maxDepth - depth });
+	        } else if (customInspect !== 'symbol' && typeof obj.inspect === 'function') {
+	            return obj.inspect();
+	        }
+	    }
+	    if (isMap(obj)) {
+	        var mapParts = [];
+	        var mapDepth = enter();
+	        if (mapIteratorNext && maxCollectionLength < mapSize.call(obj)) {
+	            var mapIterator = mapEntries.call(obj);
+	            var mapStep;
+	            while (mapParts.length < maxCollectionLength && !(mapStep = mapIteratorNext.call(mapIterator)).done) {
+	                mapParts.push(inspect(mapStep.value[0], obj, true) + ' => ' + inspect(mapStep.value[1], obj));
+	            }
+	        } else if (mapForEach) {
+	            mapForEach.call(obj, function (value, key) {
+	                if (mapParts.length < maxCollectionLength) {
+	                    mapParts.push(inspect(key, obj, true) + ' => ' + inspect(value, obj));
+	                }
+	            });
+	        }
+	        var mapLength = mapSize.call(obj);
+	        if (maxCollectionLength !== Infinity && mapLength > mapParts.length) {
+	            mapParts.push(moreItems(mapLength - mapParts.length));
+	        }
+	        leaveIfEmpty(mapParts, mapDepth);
+	        if (layout) {
+	            return breakLines(mapParts, bracesOf('Map (' + mapLength + ') {', '}', '', ''), layout);
+	        }
+	        return collectionOf('Map', mapLength, mapParts, indent);
+	    }
+	    if (isSet(obj)) {
+	        var setParts = [];
+	        var setDepth = enter();
+	        if (setIteratorNext && maxCollectionLength < setSize.call(obj)) {
+	            var setIterator = setValues.call(obj);
+	            var setStep;
+	            while (setParts.length < maxCollectionLength && !(setStep = setIteratorNext.call(setIterator)).done) {
+	                setParts.push(inspect(setStep.value, obj));
+	            }
+	        } else if (setForEach) {
+	            setForEach.call(obj, function (value) {
+	                if (setParts.length < maxCollectionLength) {
+	                    setParts.push(inspect(value, obj));
+	                }
+	            });
+	        }
+	        var setLength = setSize.call(obj);
+	        if (maxCollectionLength !== Infinity && setLength > setParts.length) {
+	            setParts.push(moreItems(setLength - setParts.length));
+	        }
+	        leaveIfEmpty(setParts, setDepth);
+	        if (layout) {
+	            return breakLines(setParts, bracesOf('Set (' + setLength + ') {', '}', '', ''), layout);
+	        }
+	        return collectionOf('Set', setLength, setParts, indent);
+	    }
+	    if (isWeakMap(obj)) {
+	        return weakCollectionOf('WeakMap');
+	    }
+	    if (isWeakSet(obj)) {
+	        return weakCollectionOf('WeakSet');
+	    }
+	    if (isWeakRef(obj)) {
+	        return weakCollectionOf('WeakRef');
+	    }
+	    if (isNumber(obj)) {
+	        return markBoxed(inspect(Number(obj)));
+	    }
+	    if (isBigInt(obj)) {
+	        return markBoxed(inspect(bigIntValueOf.call(obj)));
+	    }
+	    if (isBoolean(obj)) {
+	        return markBoxed(booleanValueOf.call(obj));
+	    }
+	    if (isString(obj)) {
+	        return markBoxed(inspect(String(obj)));
+	    }
+	    // note: in IE 8, sometimes `global !== window` but both are the prototypes of each other
+	    /* global window */
+	    if (typeof window !== 'undefined' && obj === window) {
+	        return '{ [object Window] }';
+	    }
+	    if (
+	        (typeof globalThis !== 'undefined' && obj === globalThis)
+	        || (typeof commonjsGlobal !== 'undefined' && obj === commonjsGlobal)
+	    ) {
+	        return '{ [object globalThis] }';
+	    }
+	    if (!isDate(obj) && !isRegExp(obj)) {
+	        var objectDepth = enter();
+	        var ys = arrObjKeys(obj, inspect, maxCollectionLength);
+	        leaveIfEmpty(ys, objectDepth);
+	        var isPlainObject = gPO ? gPO(obj) === Object.prototype : obj instanceof Object || obj.constructor === Object;
+	        var protoTag = (gPO ? gPO(obj) === null : !(obj instanceof Object)) ? 'null prototype' : '';
+	        var stringTag = !isPlainObject && toStringTag && Object(obj) === obj && toStringTag in obj ? $slice.call(toStr(obj), 8, -1) : protoTag ? 'Object' : '';
+	        var constructorTag = isPlainObject || typeof obj.constructor !== 'function' ? '' : obj.constructor.name ? obj.constructor.name + ' ' : '';
+	        var tag = constructorTag + (stringTag || protoTag ? '[' + $join.call($concat.call([], stringTag || [], protoTag || []), ': ') + '] ' : '');
+	        if (ys.length === 0) { return tag + '{}'; }
+	        if (layout) {
+	            return breakLines(ys, bracesOf(tag + '{', '}', '', ' '), layout);
+	        }
+	        if (indent) {
+	            return tag + '{' + indentedJoin(ys, indent) + '}';
+	        }
+	        return tag + '{ ' + $join.call(ys, ', ') + ' }';
+	    }
+	    return String(obj);
+	};
+
+	function wrapQuotes(s, defaultStyle, opts) {
+	    var style = opts.quoteStyle || defaultStyle;
+	    var quoteChar = quotes[style];
+	    return quoteChar + s + quoteChar;
+	}
+
+	function quote(s) {
+	    return $replace.call(String(s), /"/g, '&quot;');
+	}
+
+	function canTrustToString(obj) {
+	    return !toStringTag || !(typeof obj === 'object' && (toStringTag in obj || typeof obj[toStringTag] !== 'undefined'));
+	}
+	function isArray(obj) { return toStr(obj) === '[object Array]' && canTrustToString(obj); }
+	function isDate(obj) { return toStr(obj) === '[object Date]' && canTrustToString(obj); }
+	function isRegExp(obj) { return toStr(obj) === '[object RegExp]' && canTrustToString(obj); }
+	function isError(obj) { return toStr(obj) === '[object Error]' && canTrustToString(obj); }
+	function isString(obj) { return toStr(obj) === '[object String]' && canTrustToString(obj); }
+	function isNumber(obj) { return toStr(obj) === '[object Number]' && canTrustToString(obj); }
+	function isBoolean(obj) { return toStr(obj) === '[object Boolean]' && canTrustToString(obj); }
+
+	// Symbol and BigInt do have Symbol.toStringTag by spec, so that can't be used to eliminate false positives
+	function isSymbol(obj) {
+	    if (hasShammedSymbols) {
+	        return obj && typeof obj === 'object' && obj instanceof Symbol;
+	    }
+	    if (typeof obj === 'symbol') {
+	        return true;
+	    }
+	    if (!obj || typeof obj !== 'object' || !symToString) {
+	        return false;
+	    }
+	    try {
+	        symToString.call(obj);
+	        return true;
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isBigInt(obj) {
+	    if (!obj || typeof obj !== 'object' || !bigIntValueOf) {
+	        return false;
+	    }
+	    try {
+	        bigIntValueOf.call(obj);
+	        return true;
+	    } catch (e) {}
+	    return false;
+	}
+
+	var hasOwn = Object.prototype.hasOwnProperty || function (key) { return key in this; };
+	function has(obj, key) {
+	    return hasOwn.call(obj, key);
+	}
+
+	function toStr(obj) {
+	    return objectToString.call(obj);
+	}
+
+	function isTypedArray(obj) {
+	    if (typedArrayTag) {
+	        return !!typedArrayTag.call(obj);
+	    }
+	    return !toStringTag && $test.call(typedArrayToString, toStr(obj));
+	}
+
+	function getTypedArrayLength(obj) {
+	    if (typedArrayLength) {
+	        return typedArrayLength.call(obj);
+	    }
+	    var getter = typedArrayLengths[toStr(obj)];
+	    return getter ? getter.call(obj) : obj.length;
+	}
+
+	function getterOf(obj, key) {
+	    var descriptor = Object.getOwnPropertyDescriptor ? Object.getOwnPropertyDescriptor(obj, key) : null;
+	    return descriptor && typeof descriptor.get === 'function' ? descriptor.get : null;
+	}
+
+	function moreItems(count) {
+	    return '... ' + count + ' more item' + (count > 1 ? 's' : '');
+	}
+
+	function nameOf(f) {
+	    if (f.name) { return f.name; }
+	    var m = $match.call(functionToString.call(f), /^function\s*([\w$]+)/);
+	    if (m) { return m[1]; }
+	    return null;
+	}
+
+	function indexOf(xs, x) {
+	    if (xs.indexOf) { return xs.indexOf(x); }
+	    for (var i = 0, l = xs.length; i < l; i++) {
+	        if (xs[i] === x) { return i; }
+	    }
+	    return -1;
+	}
+
+	function isMap(x) {
+	    if (!mapSize || !x || typeof x !== 'object') {
+	        return false;
+	    }
+	    try {
+	        mapSize.call(x);
+	        try {
+	            setSize.call(x);
+	        } catch (s) {
+	            return true;
+	        }
+	        return x instanceof Map; // core-js workaround, pre-v2.5.0
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isWeakMap(x) {
+	    if (!weakMapHas || !x || typeof x !== 'object') {
+	        return false;
+	    }
+	    try {
+	        weakMapHas.call(x, weakMapHas);
+	        try {
+	            weakSetHas.call(x, weakSetHas);
+	        } catch (s) {
+	            return true;
+	        }
+	        return x instanceof WeakMap; // core-js workaround, pre-v2.5.0
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isWeakRef(x) {
+	    if (!weakRefDeref || !x || typeof x !== 'object') {
+	        return false;
+	    }
+	    try {
+	        weakRefDeref.call(x);
+	        return true;
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isSet(x) {
+	    if (!setSize || !x || typeof x !== 'object') {
+	        return false;
+	    }
+	    try {
+	        setSize.call(x);
+	        try {
+	            mapSize.call(x);
+	        } catch (m) {
+	            return true;
+	        }
+	        return x instanceof Set; // core-js workaround, pre-v2.5.0
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isWeakSet(x) {
+	    if (!weakSetHas || !x || typeof x !== 'object') {
+	        return false;
+	    }
+	    try {
+	        weakSetHas.call(x, weakSetHas);
+	        try {
+	            weakMapHas.call(x, weakMapHas);
+	        } catch (s) {
+	            return true;
+	        }
+	        return x instanceof WeakSet; // core-js workaround, pre-v2.5.0
+	    } catch (e) {}
+	    return false;
+	}
+
+	function isElement(x) {
+	    if (!x || typeof x !== 'object') { return false; }
+	    if (typeof HTMLElement !== 'undefined' && x instanceof HTMLElement) {
+	        return true;
+	    }
+	    return typeof x.nodeName === 'string' && typeof x.getAttribute === 'function';
+	}
+
+	function inspectString(str, opts) {
+	    if (str.length > opts.maxStringLength) {
+	        var remaining = str.length - opts.maxStringLength;
+	        var trailer = '... ' + remaining + ' more character' + (remaining > 1 ? 's' : '');
+	        return inspectString($slice.call(str, 0, opts.maxStringLength), opts) + trailer;
+	    }
+	    var quoteRE = quoteREs[opts.quoteStyle || 'single'];
+	    quoteRE.lastIndex = 0;
+	    // eslint-disable-next-line no-control-regex
+	    var s = $replace.call($replace.call(str, quoteRE, '\\$1'), opts.multilineStrings ? /[\x00-\x09\x0b-\x1f]/g : /[\x00-\x1f]/g, lowbyte);
+	    return wrapQuotes(s, 'single', opts);
+	}
+
+	function lowbyte(c) {
+	    var n = c.charCodeAt(0);
+	    var x = {
+	        8: 'b',
+	        9: 't',
+	        10: 'n',
+	        12: 'f',
+	        13: 'r'
+	    }[n];
+	    if (x) { return '\\' + x; }
+	    return '\\x' + (n < 0x10 ? '0' : '') + $toUpperCase.call(n.toString(16));
+	}
+
+	function markBoxed(str) {
+	    return 'Object(' + str + ')';
+	}
+
+	function weakCollectionOf(type) {
+	    return type + ' { ? }';
+	}
+
+	function collectionOf(type, size, entries, indent) {
+	    var joinedEntries = indent ? indentedJoin(entries, indent) : $join.call(entries, ', ');
+	    return type + ' (' + size + ') {' + joinedEntries + '}';
+	}
+
+	// the following three functions port the line-breaking logic of node's `util.inspect` (with its default `compact: 3`), from `lib/internal/util/inspect.js`
+	function isBelowBreakLength(entries, start, breakLength) {
+	    if (breakLength === Infinity) {
+	        return singleLineValues(entries);
+	    }
+	    var totalLength = entries.length + start;
+	    if (totalLength + entries.length > breakLength) {
+	        return false;
+	    }
+	    for (var i = 0; i < entries.length; i++) {
+	        totalLength += entries[i].length;
+	        if (totalLength > breakLength) {
+	            return false;
+	        }
+	    }
+	    return true;
+	}
+
+	function padTo(str, width, atStart) {
+	    var fill = width > str.length ? $join.call(Array(width - str.length + 1), ' ') : '';
+	    return atStart ? fill + str : str + fill;
+	}
+
+	function groupArrayElements(entries, layout, value) {
+	    var separatorSpace = 2; // a comma and a space
+	    var totalLength = 0;
+	    var maxLength = 0;
+	    var outputLength = entries.length;
+	    if (layout.maxCollectionLength < entries.length) {
+	        outputLength -= 1; // leave the `... N more items` entry out of the grouping
+	    }
+	    var dataLen = [];
+	    for (var i = 0; i < outputLength; i++) {
+	        dataLen[i] = getStringWidth(entries[i]);
+	        totalLength += dataLen[i] + separatorSpace;
+	        if (maxLength < dataLen[i]) {
+	            maxLength = dataLen[i];
+	        }
+	    }
+	    var actualMax = maxLength + separatorSpace;
+	    var indentationLvl = layout.indent.prev.length;
+	    if ((actualMax * 3) + indentationLvl >= layout.breakLength || (totalLength / actualMax <= 5 && maxLength > 6)) {
+	        return entries;
+	    }
+	    var averageBias = $sqrt(actualMax - (totalLength / entries.length));
+	    var biasedMax = $max(actualMax - 3 - averageBias, 1);
+	    var columns = $min(
+	        $round($sqrt(2.5 * biasedMax * outputLength) / biasedMax),
+	        $floor((layout.breakLength - indentationLvl) / actualMax),
+	        12, // `compact` * 4
+	        15
+	    );
+	    if (columns <= 1) {
+	        return entries;
+	    }
+	    var maxLineLength = [];
+	    for (var c = 0; c < columns; c++) {
+	        var lineMaxLength = 0;
+	        for (var j = c; j < entries.length; j += columns) {
+	            if (dataLen[j] > lineMaxLength) {
+	                lineMaxLength = dataLen[j];
+	            }
+	        }
+	        maxLineLength[c] = lineMaxLength + separatorSpace;
+	    }
+	    var numeric = true;
+	    for (var k = 0; k < entries.length && numeric; k++) {
+	        numeric = typeof value[k] === 'number' || typeof value[k] === 'bigint';
+	    }
+	    var grouped = [];
+	    for (var row = 0; row < outputLength; row += columns) {
+	        var max = $min(row + columns, outputLength);
+	        var str = '';
+	        var col = row;
+	        for (; col < max - 1; col++) {
+	            str += padTo(entries[col] + ', ', maxLineLength[col - row] + (entries[col].length - dataLen[col]), numeric);
+	        }
+	        var lastPadding = maxLineLength[col - row] + (entries[col].length - dataLen[col]) - separatorSpace;
+	        str += numeric ? padTo(entries[col], lastPadding, true) : entries[col];
+	        grouped.push(str);
+	    }
+	    if (outputLength < entries.length) {
+	        grouped.push(entries[outputLength]);
+	    }
+	    return grouped;
+	}
+
+	// `padding` goes inside the braces only when the entries fit on one line
+	function bracesOf(opening, closing, base, padding) {
+	    return [
+	        opening,
+	        closing,
+	        base,
+	        padding
+	    ];
+	}
+
+	function breakLines(entries, braces, layout, arrayValue) {
+	    var output = arrayValue && entries.length > 6 ? groupArrayElements(entries, layout, arrayValue) : entries;
+	    var base = braces[2] ? braces[2] + ' ' : '';
+	    if (layout.state.currentDepth - layout.depth < 3 && output.length === entries.length) {
+	        var start = output.length + layout.indent.prev.length + braces[0].length + braces[2].length + 10;
+	        if (isBelowBreakLength(output, start, layout.breakLength)) {
+	            var joined = $join.call(output, ', ');
+	            if (indexOf(joined, '\n') < 0) {
+	                return base + braces[0] + braces[3] + joined + braces[3] + braces[1];
+	            }
+	        }
+	    }
+	    return base + braces[0] + indentedJoin(output, layout.indent) + braces[1];
+	}
+
+	function singleLineValues(xs) {
+	    for (var i = 0; i < xs.length; i++) {
+	        if (indexOf(xs[i], '\n') >= 0) {
+	            return false;
+	        }
+	    }
+	    return true;
+	}
+
+	function getIndent(opts, depth) {
+	    var baseIndent;
+	    if (opts.indent === '\t') {
+	        baseIndent = '\t';
+	    } else if (typeof opts.indent === 'number' && opts.indent > 0) {
+	        baseIndent = $join.call(Array(opts.indent + 1), ' ');
+	    } else {
+	        return null;
+	    }
+	    return {
+	        base: baseIndent,
+	        prev: $join.call(Array(depth + 1), baseIndent)
+	    };
+	}
+
+	function indentedJoin(xs, indent) {
+	    if (xs.length === 0) { return ''; }
+	    var lineJoiner = '\n' + indent.prev + indent.base;
+	    return lineJoiner + $join.call(xs, ',' + lineJoiner) + '\n' + indent.prev;
+	}
+
+	function arrObjKeys(obj, inspect, maxLength) {
+	    var isArr = isArray(obj);
+	    var limit = typeof maxLength === 'number' ? maxLength : Infinity;
+	    var typedLength = !isArr && limit !== Infinity && isTypedArray(obj) ? getTypedArrayLength(obj) : null;
+	    if (typeof typedLength !== 'number' || typedLength <= limit) {
+	        typedLength = null;
+	    }
+	    var xs = [];
+	    if (isArr) {
+	        xs.length = obj.length < limit ? obj.length : limit;
+	        for (var i = 0; i < obj.length && i < limit; i++) {
+	            xs[i] = has(obj, i) ? inspect(obj[i], obj) : '';
+	        }
+	        if (obj.length > limit) {
+	            xs.push(moreItems(obj.length - limit));
+	        }
+	    } else if (typedLength !== null) {
+	        for (var t = 0; t < limit; t++) {
+	            xs.push(t + ': ' + inspect(obj[t], obj));
+	        }
+	        xs.push(moreItems(typedLength - limit));
+	    }
+	    var syms = typeof gOPS === 'function' ? gOPS(obj) : [];
+	    var symMap;
+	    if (hasShammedSymbols) {
+	        symMap = {};
+	        for (var k = 0; k < syms.length; k++) {
+	            symMap['$' + syms[k]] = syms[k];
+	        }
+	    }
+
+	    for (var key in obj) { // eslint-disable-line no-restricted-syntax
+	        if (!has(obj, key)) { continue; } // eslint-disable-line no-restricted-syntax, no-continue
+	        if (isArr && String(Number(key)) === key && key < obj.length) { continue; } // eslint-disable-line no-restricted-syntax, no-continue
+	        if (typedLength !== null && String(Number(key)) === key && key < typedLength) { continue; } // eslint-disable-line no-restricted-syntax, no-continue
+	        if (hasShammedSymbols && symMap['$' + key] instanceof Symbol) {
+	            // this is to prevent shammed Symbols, which are stored as strings, from being included in the string key section
+	            continue; // eslint-disable-line no-restricted-syntax, no-continue
+	        } else if ($test.call(/[^\w$]/, key)) {
+	            xs.push(inspect(key, obj) + ': ' + inspect(obj[key], obj));
+	        } else {
+	            xs.push(key + ': ' + inspect(obj[key], obj));
+	        }
+	    }
+	    if (typeof gOPS === 'function') {
+	        for (var j = 0; j < syms.length; j++) {
+	            if (isEnumerable.call(obj, syms[j])) {
+	                xs.push('[' + inspect(syms[j]) + ']: ' + inspect(obj[syms[j]], obj));
+	            }
+	        }
+	    }
+	    return xs;
+	}
+	return objectInspect;
+}
+
+var isPropertyKey$1;
+var hasRequiredIsPropertyKey$1;
+
+function requireIsPropertyKey$1 () {
+	if (hasRequiredIsPropertyKey$1) return isPropertyKey$1;
+	hasRequiredIsPropertyKey$1 = 1;
+
+	isPropertyKey$1 = function isPropertyKey(argument) {
+		return typeof argument === 'string' || typeof argument === 'symbol';
+	};
+	return isPropertyKey$1;
+}
+
+var isObject$1;
+var hasRequiredIsObject$1;
+
+function requireIsObject$1 () {
+	if (hasRequiredIsObject$1) return isObject$1;
+	hasRequiredIsObject$1 = 1;
+
+	/** @type {import('./isObject')} */
+	isObject$1 = function isObject(x) {
+		return !!x && (typeof x === 'function' || typeof x === 'object');
+	};
+	return isObject$1;
+}
+
+var Get;
+var hasRequiredGet;
+
+function requireGet () {
+	if (hasRequiredGet) return Get;
+	hasRequiredGet = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var inspect = /*@__PURE__*/ requireObjectInspect();
+
+	var isPropertyKey = requireIsPropertyKey$1();
+
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	// https://262.ecma-international.org/6.0/#sec-get-o-p
+
+	Get = function Get(O, P) {
+		// 7.3.1.1
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: Type(O) is not Object');
+		}
+		// 7.3.1.2
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: P is not a Property Key, got ' + inspect(P));
+		}
+		// 7.3.1.3
+		return O[P];
+	};
+	return Get;
+}
+
+var _isFinite;
+var hasRequired_isFinite;
+
+function require_isFinite () {
+	if (hasRequired_isFinite) return _isFinite;
+	hasRequired_isFinite = 1;
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+
+	/** @type {import('./isFinite')} */
+	_isFinite = function isFinite(x) {
+		return (typeof x === 'number' || typeof x === 'bigint')
+	        && !$isNaN(x)
+	        && x !== Infinity
+	        && x !== -Infinity;
+	};
+	return _isFinite;
+}
+
+var isInteger$1;
+var hasRequiredIsInteger$1;
+
+function requireIsInteger$1 () {
+	if (hasRequiredIsInteger$1) return isInteger$1;
+	hasRequiredIsInteger$1 = 1;
+
+	var $abs = requireAbs();
+	var $floor = requireFloor$1();
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+	var $isFinite = /*@__PURE__*/ require_isFinite();
+
+	/** @type {import('./isInteger')} */
+	isInteger$1 = function isInteger(argument) {
+		if (typeof argument !== 'number' || $isNaN(argument) || !$isFinite(argument)) {
+			return false;
+		}
+		var absValue = $abs(argument);
+		return $floor(absValue) === absValue;
+	};
+	return isInteger$1;
+}
+
+var isArrayBuffer;
+var hasRequiredIsArrayBuffer;
+
+function requireIsArrayBuffer () {
+	if (hasRequiredIsArrayBuffer) return isArrayBuffer;
+	hasRequiredIsArrayBuffer = 1;
+
+	var callBind = requireCallBind();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $ArrayBuffer = GetIntrinsic('%ArrayBuffer%', true);
+	/** @type {undefined | ((receiver: ArrayBuffer) => number) | ((receiver: unknown) => never)} */
+	var $byteLength = callBound('ArrayBuffer.prototype.byteLength', true);
+	var $toString = callBound('Object.prototype.toString');
+
+	// in node 0.10, ArrayBuffers have no prototype methods, but have an own slot-checking `slice` method
+	var abSlice = !!$ArrayBuffer && !$byteLength && new $ArrayBuffer(0).slice;
+	var $abSlice = !!abSlice && callBind(abSlice);
+
+	/** @type {import('.')} */
+	isArrayBuffer = $byteLength || $abSlice
+		? function isArrayBuffer(obj) {
+			if (!obj || typeof obj !== 'object') {
+				return false;
+			}
+			try {
+				if ($byteLength) {
+					// @ts-expect-error no idea why TS can't handle the overload
+					$byteLength(obj);
+				} else {
+					// @ts-expect-error TS chooses not to type-narrow inside a closure
+					$abSlice(obj, 0);
+				}
+				return true;
+			} catch (e) {
+				return false;
+			}
+		}
+		: $ArrayBuffer
+			// in node 0.8, ArrayBuffers have no prototype or own methods, but also no Symbol.toStringTag
+			? function isArrayBuffer(obj) {
+				return $toString(obj) === '[object ArrayBuffer]';
+			}
+			// @ts-expect-error
+			: function isArrayBuffer(obj) { // eslint-disable-line no-unused-vars
+				return false;
+			};
+	return isArrayBuffer;
+}
+
+var arrayBufferByteLength;
+var hasRequiredArrayBufferByteLength$1;
+
+function requireArrayBufferByteLength$1 () {
+	if (hasRequiredArrayBufferByteLength$1) return arrayBufferByteLength;
+	hasRequiredArrayBufferByteLength$1 = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var $byteLength = callBound('ArrayBuffer.prototype.byteLength', true);
+
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+
+	/** @type {import('.')} */
+	arrayBufferByteLength = function byteLength(ab) {
+		if (!isArrayBuffer(ab)) {
+			return NaN;
+		}
+		return $byteLength ? $byteLength(ab) : ab.byteLength;
+	}; // in node < 0.11, byteLength is an own nonconfigurable property
+	return arrayBufferByteLength;
+}
+
+var isSharedArrayBuffer;
+var hasRequiredIsSharedArrayBuffer;
+
+function requireIsSharedArrayBuffer () {
+	if (hasRequiredIsSharedArrayBuffer) return isSharedArrayBuffer;
+	hasRequiredIsSharedArrayBuffer = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	/** @type {undefined | ((thisArg: SharedArrayBuffer) => number)} */
+	var $byteLength = callBound('SharedArrayBuffer.prototype.byteLength', true);
+
+	/** @type {import('.')} */
+	isSharedArrayBuffer = $byteLength
+		? function isSharedArrayBuffer(obj) {
+			if (!obj || typeof obj !== 'object') {
+				return false;
+			}
+			try {
+				// @ts-expect-error TS can't figure out this closed-over variable is non-nullable, and it's fine that `obj` might not be a SAB
+				$byteLength(obj);
+				return true;
+			} catch (e) {
+				return false;
+			}
+		}
+		: function isSharedArrayBuffer(_obj) { // eslint-disable-line no-unused-vars
+			return false;
+		};
+	return isSharedArrayBuffer;
+}
+
+var IsDetachedBuffer;
+var hasRequiredIsDetachedBuffer;
+
+function requireIsDetachedBuffer () {
+	if (hasRequiredIsDetachedBuffer) return IsDetachedBuffer;
+	hasRequiredIsDetachedBuffer = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var $byteLength = /*@__PURE__*/ requireArrayBufferByteLength$1();
+	var availableTypedArrays = /*@__PURE__*/ requireAvailableTypedArrays()();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+	var isSharedArrayBuffer = /*@__PURE__*/ requireIsSharedArrayBuffer();
+
+	var $sabByteLength = callBound('SharedArrayBuffer.prototype.byteLength', true);
+
+	// https://262.ecma-international.org/8.0/#sec-isdetachedbuffer
+
+	IsDetachedBuffer = function IsDetachedBuffer(arrayBuffer) {
+		var isSAB = isSharedArrayBuffer(arrayBuffer);
+		if (!isArrayBuffer(arrayBuffer) && !isSAB) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must be an Object with an [[ArrayBufferData]] internal slot');
+		}
+		if ((isSAB ? $sabByteLength : $byteLength)(arrayBuffer) === 0) {
+			try {
+				new commonjsGlobal[availableTypedArrays[0]](arrayBuffer); // eslint-disable-line no-new
+			} catch (error) {
+				return !!error && error.name === 'TypeError';
+			}
+		}
+		return false;
+	};
+	return IsDetachedBuffer;
+}
+
+var HasOwnProperty;
+var hasRequiredHasOwnProperty;
+
+function requireHasOwnProperty () {
+	if (hasRequiredHasOwnProperty) return HasOwnProperty;
+	hasRequiredHasOwnProperty = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var hasOwn = /*@__PURE__*/ requireHasown();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var isPropertyKey = requireIsPropertyKey$1();
+
+	// https://262.ecma-international.org/6.0/#sec-hasownproperty
+
+	HasOwnProperty = function HasOwnProperty(O, P) {
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: `O` must be an Object');
+		}
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: `P` must be a Property Key');
+		}
+		return hasOwn(O, P);
+	};
+	return HasOwnProperty;
+}
+
+var IsArray$1;
+var hasRequiredIsArray$1;
+
+function requireIsArray$1 () {
+	if (hasRequiredIsArray$1) return IsArray$1;
+	hasRequiredIsArray$1 = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $Array = GetIntrinsic('%Array%');
+
+	// eslint-disable-next-line global-require
+	var toStr = !$Array.isArray && /*@__PURE__*/ requireCallBound()('Object.prototype.toString');
+
+	IsArray$1 = $Array.isArray || function IsArray(argument) {
+		return toStr(argument) === '[object Array]';
+	};
+	return IsArray$1;
+}
+
+var IsArray;
+var hasRequiredIsArray;
+
+function requireIsArray () {
+	if (hasRequiredIsArray) return IsArray;
+	hasRequiredIsArray = 1;
+
+	// https://262.ecma-international.org/6.0/#sec-isarray
+	IsArray = requireIsArray$1();
+	return IsArray;
+}
+
+var IsBigIntElementType;
+var hasRequiredIsBigIntElementType;
+
+function requireIsBigIntElementType () {
+	if (hasRequiredIsBigIntElementType) return IsBigIntElementType;
+	hasRequiredIsBigIntElementType = 1;
+
+	// https://262.ecma-international.org/15.0/#sec-isbigintelementtype
+
+	IsBigIntElementType = function IsBigIntElementType(type) {
+		return type === 'BIGUINT64' || type === 'BIGINT64';
+	};
+	return IsBigIntElementType;
+}
+
+var IsUnsignedElementType;
+var hasRequiredIsUnsignedElementType;
+
+function requireIsUnsignedElementType () {
+	if (hasRequiredIsUnsignedElementType) return IsUnsignedElementType;
+	hasRequiredIsUnsignedElementType = 1;
+
+	// https://262.ecma-international.org/15.0/#sec-isunsignedelementtype
+
+	IsUnsignedElementType = function IsUnsignedElementType(type) {
+		return type === 'UINT8'
+			|| type === 'UINT8C'
+			|| type === 'UINT16'
+			|| type === 'UINT32'
+			|| type === 'BIGUINT64';
+	};
+	return IsUnsignedElementType;
+}
+
+var bytesAsFloat16;
+var hasRequiredBytesAsFloat16;
+
+function requireBytesAsFloat16 () {
+	if (hasRequiredBytesAsFloat16) return bytesAsFloat16;
+	hasRequiredBytesAsFloat16 = 1;
+
+	var $pow = /*@__PURE__*/ requirePow();
+
+	bytesAsFloat16 = function bytesAsFloat32(rawBytes) {
+		// return new $Float16Array(new $Uint8Array(rawBytes).buffer)[0];
+		/*
+	        Let value be the byte elements of rawBytes concatenated and interpreted as a little-endian bit string encoding of an IEEE 754-2019 binary16 value.
+	        If value is a NaN, return NaN.
+	        Return the Number value that corresponds to value.
+	    */
+
+		var bits = (rawBytes[1] << 8) | rawBytes[0];
+
+		// extract sign, exponent, mantissa
+		var sign = bits & 0x8000 ? -1 : 1;
+		var exponent = (bits & 0x7C00) >> 10;
+		var mantissa = bits & 0x03FF;
+
+		// zero (±0)
+		if (exponent === 0 && mantissa === 0) {
+			return sign === 1 ? 0 : -0;
+		}
+
+		// infinities
+		if (exponent === 0x1F && mantissa === 0) {
+			return sign === 1 ? Infinity : -Infinity;
+		}
+
+		// NaN
+		if (exponent === 0x1F && mantissa !== 0) {
+			return NaN;
+		}
+
+		// remove bias (15)
+		exponent -= 15;
+
+		// subnormals
+		if (exponent === -15) {
+			// value = sign * (mantissa) * 2^(1-bias-10) = mantissa * 2^(-14-10)
+			return sign * mantissa * $pow(2, -24);
+		}
+
+		// normals
+		// value = sign * (1 + mantissa/2^10) * 2^exponent
+		return sign * (1 + (mantissa * $pow(2, -10))) * $pow(2, exponent);
+	};
+	return bytesAsFloat16;
+}
+
+var bytesAsFloat32;
+var hasRequiredBytesAsFloat32;
+
+function requireBytesAsFloat32 () {
+	if (hasRequiredBytesAsFloat32) return bytesAsFloat32;
+	hasRequiredBytesAsFloat32 = 1;
+
+	var $pow = /*@__PURE__*/ requirePow();
+
+	bytesAsFloat32 = function bytesAsFloat32(rawBytes) {
+		// return new $Float32Array(new $Uint8Array(rawBytes).buffer)[0];
+
+		/*
+	        Let value be the byte elements of rawBytes concatenated and interpreted as a little-endian bit string encoding of an IEEE 754-2008 binary32 value.
+	If value is an IEEE 754-2008 binary32 NaN value, return the NaN Number value.
+	Return the Number value that corresponds to value.
+	        */
+		var sign = rawBytes[3] & 0x80 ? -1 : 1; // Check the sign bit
+		var exponent = ((rawBytes[3] & 0x7F) << 1)
+			| (rawBytes[2] >> 7); // Combine bits for exponent
+		var mantissa = ((rawBytes[2] & 0x7F) << 16)
+			| (rawBytes[1] << 8)
+			| rawBytes[0]; // Combine bits for mantissa
+
+		if (exponent === 0 && mantissa === 0) {
+			return sign === 1 ? 0 : -0;
+		}
+		if (exponent === 0xFF && mantissa === 0) {
+			return sign === 1 ? Infinity : -Infinity;
+		}
+		if (exponent === 0xFF && mantissa !== 0) {
+			return NaN;
+		}
+
+		exponent -= 127; // subtract the bias
+
+		if (exponent === -127) {
+			return sign * mantissa * $pow(2, -126 - 23);
+		}
+		return sign * (1 + (mantissa * $pow(2, -23))) * $pow(2, exponent);
+	};
+	return bytesAsFloat32;
+}
+
+var bytesAsFloat64;
+var hasRequiredBytesAsFloat64;
+
+function requireBytesAsFloat64 () {
+	if (hasRequiredBytesAsFloat64) return bytesAsFloat64;
+	hasRequiredBytesAsFloat64 = 1;
+
+	var $pow = /*@__PURE__*/ requirePow();
+
+	bytesAsFloat64 = function bytesAsFloat64(rawBytes) {
+		// return new $Float64Array(new $Uint8Array(rawBytes).buffer)[0];
+
+		/*
+	    Let value be the byte elements of rawBytes concatenated and interpreted as a little-endian bit string encoding of an IEEE 754-2008 binary64 value.
+	If value is an IEEE 754-2008 binary64 NaN value, return the NaN Number value.
+	Return the Number value that corresponds to value.
+	    */
+		var sign = rawBytes[7] & 0x80 ? -1 : 1; // first bit
+		var exponent = ((rawBytes[7] & 0x7F) << 4) // 7 bits from index 7
+	        | ((rawBytes[6] & 0xF0) >> 4); // 4 bits from index 6
+		var mantissa = ((rawBytes[6] & 0x0F) * 0x1000000000000) // 4 bits from index 6
+	        + (rawBytes[5] * 0x10000000000) // 8 bits from index 5
+	        + (rawBytes[4] * 0x100000000) // 8 bits from index 4
+	        + (rawBytes[3] * 0x1000000) // 8 bits from index 3
+	        + (rawBytes[2] * 0x10000) // 8 bits from index 2
+	        + (rawBytes[1] * 0x100) // 8 bits from index 1
+	        + rawBytes[0]; // 8 bits from index 0
+
+		if (exponent === 0 && mantissa === 0) {
+			return sign * 0;
+		}
+		if (exponent === 0x7FF && mantissa !== 0) {
+			return NaN;
+		}
+		if (exponent === 0x7FF && mantissa === 0) {
+			return sign * Infinity;
+		}
+
+		exponent -= 1023; // subtract the bias
+
+		// Handle subnormal numbers
+		if (exponent === -1023) {
+			return sign * mantissa * 5e-324; // $pow(2, -1022 - 52)
+		}
+
+		return sign * (1 + (mantissa / 0x10000000000000)) * $pow(2, exponent);
+	};
+	return bytesAsFloat64;
+}
+
+var bytesAsInteger;
+var hasRequiredBytesAsInteger;
+
+function requireBytesAsInteger () {
+	if (hasRequiredBytesAsInteger) return bytesAsInteger;
+	hasRequiredBytesAsInteger = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $pow = /*@__PURE__*/ requirePow();
+
+	var $Number = GetIntrinsic('%Number%');
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+
+	bytesAsInteger = function bytesAsInteger(rawBytes, elementSize, isUnsigned, isBigInt) {
+		var Z = isBigInt ? $BigInt : $Number;
+
+		// this is common to both branches
+		var intValue = Z(0);
+		for (var i = 0; i < rawBytes.length; i++) {
+			intValue += Z(rawBytes[i] * $pow(2, 8 * i));
+		}
+		/*
+		Let intValue be the byte elements of rawBytes concatenated and interpreted as a bit string encoding of an unsigned little-endian binary number.
+		*/
+
+		if (!isUnsigned) { // steps 5-6
+			// Let intValue be the byte elements of rawBytes concatenated and interpreted as a bit string encoding of a binary little-endian 2's complement number of bit length elementSize × 8.
+			var bitLength = elementSize * 8;
+
+			if (rawBytes[elementSize - 1] & 0x80) {
+				intValue -= Z($pow(2, bitLength));
+			}
+		}
+
+		return intValue; // step 7
+	};
+	return bytesAsInteger;
+}
+
+var every;
+var hasRequiredEvery;
+
+function requireEvery () {
+	if (hasRequiredEvery) return every;
+	hasRequiredEvery = 1;
+
+	every = function every(array, predicate) {
+		for (var i = 0; i < array.length; i += 1) {
+			if (!predicate(array[i], i, array)) {
+				return false;
+			}
+		}
+		return true;
+	};
+	return every;
+}
+
+var isByteValue;
+var hasRequiredIsByteValue;
+
+function requireIsByteValue () {
+	if (hasRequiredIsByteValue) return isByteValue;
+	hasRequiredIsByteValue = 1;
+
+	isByteValue = function isByteValue(value) {
+		return typeof value === 'number' && value >= 0 && value <= 255 && (value | 0) === value;
+	};
+	return isByteValue;
+}
+
+var typedArrayObjects;
+var hasRequiredTypedArrayObjects;
+
+function requireTypedArrayObjects () {
+	if (hasRequiredTypedArrayObjects) return typedArrayObjects;
+	hasRequiredTypedArrayObjects = 1;
+
+	// https://262.ecma-international.org/16.0/#table-the-typedarray-constructors
+
+	typedArrayObjects = {
+		__proto__: null,
+		name: {
+			__proto__: null,
+			$Int8Array: 'INT8',
+			$Uint8Array: 'UINT8',
+			$Uint8ClampedArray: 'UINT8C',
+			$Int16Array: 'INT16',
+			$Uint16Array: 'UINT16',
+			$Int32Array: 'INT32',
+			$Uint32Array: 'UINT32',
+			$BigInt64Array: 'BIGINT64',
+			$BigUint64Array: 'BIGUINT64',
+			$Float16Array: 'FLOAT16',
+			$Float32Array: 'FLOAT32',
+			$Float64Array: 'FLOAT64'
+		},
+		size: {
+			__proto__: null,
+			$INT8: 1,
+			$UINT8: 1,
+			$UINT8C: 1,
+			$INT16: 2,
+			$UINT16: 2,
+			$INT32: 4,
+			$UINT32: 4,
+			$BIGINT64: 8,
+			$BIGUINT64: 8,
+			$FLOAT16: 2,
+			$FLOAT32: 4,
+			$FLOAT64: 8
+		},
+		choices: '"INT8", "UINT8", "UINT8C", "INT16", "UINT16", "INT32", "UINT32", "BIGINT64", "BIGUINT64", "FLOAT16", "FLOAT32", or "FLOAT64"'
+	};
+	return typedArrayObjects;
+}
+
+var RawBytesToNumeric;
+var hasRequiredRawBytesToNumeric;
+
+function requireRawBytesToNumeric () {
+	if (hasRequiredRawBytesToNumeric) return RawBytesToNumeric;
+	hasRequiredRawBytesToNumeric = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $RangeError = /*@__PURE__*/ requireRange();
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+
+	var hasOwnProperty = requireHasOwnProperty();
+	var IsArray = requireIsArray();
+	var IsBigIntElementType = requireIsBigIntElementType();
+	var IsUnsignedElementType = requireIsUnsignedElementType();
+
+	var bytesAsFloat16 = requireBytesAsFloat16();
+	var bytesAsFloat32 = requireBytesAsFloat32();
+	var bytesAsFloat64 = requireBytesAsFloat64();
+	var bytesAsInteger = requireBytesAsInteger();
+	var every = requireEvery();
+	var isByteValue = requireIsByteValue();
+
+	var $reverse = callBound('Array.prototype.reverse');
+	var $slice = callBound('Array.prototype.slice');
+
+	var tableTAO = requireTypedArrayObjects();
+
+	// https://262.ecma-international.org/15.0/#sec-rawbytestonumeric
+
+	RawBytesToNumeric = function RawBytesToNumeric(type, rawBytes, isLittleEndian) {
+		if (!hasOwnProperty(tableTAO.size, '$' + type)) {
+			throw new $TypeError('Assertion failed: `type` must be a TypedArray element type');
+		}
+		if (!IsArray(rawBytes) || !every(rawBytes, isByteValue)) {
+			throw new $TypeError('Assertion failed: `rawBytes` must be an Array of bytes');
+		}
+		if (typeof isLittleEndian !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isLittleEndian` must be a Boolean');
+		}
+
+		var elementSize = tableTAO.size['$' + type]; // step 1
+
+		if (rawBytes.length !== elementSize) {
+			// this assertion is not in the spec, but it'd be an editorial error if it were ever violated
+			throw new $RangeError('Assertion failed: `rawBytes` must have a length of ' + elementSize + ' for type ' + type);
+		}
+
+		var isBigInt = IsBigIntElementType(type);
+		if (isBigInt && !$BigInt) {
+			throw new $SyntaxError('this environment does not support BigInts');
+		}
+
+		// eslint-disable-next-line no-param-reassign
+		rawBytes = $slice(rawBytes, 0, elementSize);
+		if (!isLittleEndian) {
+			$reverse(rawBytes); // step 2
+		}
+
+		if (type === 'FLOAT16') { // step 3
+			return bytesAsFloat16(rawBytes);
+		}
+
+		if (type === 'FLOAT32') { // step 4
+			return bytesAsFloat32(rawBytes);
+		}
+
+		if (type === 'FLOAT64') { // step 5
+			return bytesAsFloat64(rawBytes);
+		}
+
+		return bytesAsInteger(rawBytes, elementSize, IsUnsignedElementType(type), isBigInt);
+	};
+	return RawBytesToNumeric;
+}
+
+var isarray;
+var hasRequiredIsarray;
+
+function requireIsarray () {
+	if (hasRequiredIsarray) return isarray;
+	hasRequiredIsarray = 1;
+	var toString = {}.toString;
+
+	isarray = Array.isArray || function (arr) {
+	  return toString.call(arr) == '[object Array]';
+	};
+	return isarray;
+}
+
+var safeArrayConcat;
+var hasRequiredSafeArrayConcat;
+
+function requireSafeArrayConcat () {
+	if (hasRequiredSafeArrayConcat) return safeArrayConcat;
+	hasRequiredSafeArrayConcat = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	var $concat = GetIntrinsic('%Array.prototype.concat%');
+
+	var callBind = requireCallBind();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var $slice = callBound('Array.prototype.slice');
+
+	var hasSymbols = requireShams$1()();
+	var isConcatSpreadable = hasSymbols && Symbol.isConcatSpreadable;
+
+	/** @type {never[]} */ var empty = [];
+	var $concatApply = isConcatSpreadable ? callBind.apply($concat, empty) : null;
+
+	// eslint-disable-next-line no-extra-parens
+	var isArray = isConcatSpreadable ? /** @type {(value: unknown) => value is unknown[]} */ (requireIsarray()) : null;
+
+	/** @type {import('.')} */
+	safeArrayConcat = isConcatSpreadable
+		// eslint-disable-next-line no-unused-vars
+		? function safeArrayConcat(item) {
+			for (var i = 0; i < arguments.length; i += 1) {
+				/** @type {typeof item} */ var arg = arguments[i];
+				// @ts-expect-error ts(2538) see https://github.com/microsoft/TypeScript/issues/9998#issuecomment-1890787975; works if `const`
+				if (arg && typeof arg === 'object' && typeof arg[isConcatSpreadable] === 'boolean') {
+					// @ts-expect-error ts(7015) TS doesn't yet support Symbol indexing
+					if (!empty[isConcatSpreadable]) {
+						// @ts-expect-error ts(7015) TS doesn't yet support Symbol indexing
+						empty[isConcatSpreadable] = true;
+					}
+					// @ts-expect-error ts(2721) ts(18047) not sure why TS can't figure out this can't be null
+					var arr = isArray(arg) ? $slice(arg) : [arg];
+					// @ts-expect-error ts(7015) TS can't handle expandos on an array
+					arr[isConcatSpreadable] = true; // shadow the property. TODO: use [[Define]]
+					arguments[i] = arr;
+				}
+			}
+			// @ts-expect-error ts(2345) https://github.com/microsoft/TypeScript/issues/57164 TS doesn't understand that apply can take an arguments object
+			return $concatApply(arguments);
+		}
+		: callBind($concat, empty);
+	return safeArrayConcat;
+}
+
+var isTypedArray;
+var hasRequiredIsTypedArray;
+
+function requireIsTypedArray () {
+	if (hasRequiredIsTypedArray) return isTypedArray;
+	hasRequiredIsTypedArray = 1;
+
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+
+	/** @type {import('.')} */
+	isTypedArray = function isTypedArray(value) {
+		return !!whichTypedArray(value);
+	};
+	return isTypedArray;
+}
+
+var typedArrayBuffer;
+var hasRequiredTypedArrayBuffer;
+
+function requireTypedArrayBuffer () {
+	if (hasRequiredTypedArrayBuffer) return typedArrayBuffer;
+	hasRequiredTypedArrayBuffer = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	/** @type {undefined | ((thisArg: import('.').TypedArray) => Buffer<ArrayBufferLike>)} */
+	var $typedArrayBuffer = callBound('TypedArray.prototype.buffer', true);
+
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+
+	/** @type {import('.')} */
+	// node <= 0.10, < 0.11.4 has a nonconfigurable own property instead of a prototype getter
+	typedArrayBuffer = $typedArrayBuffer || function typedArrayBuffer(x) {
+		if (!isTypedArray(x)) {
+			throw new $TypeError('Not a Typed Array');
+		}
+		return x.buffer;
+	};
+	return typedArrayBuffer;
+}
+
+var defaultEndianness;
+var hasRequiredDefaultEndianness;
+
+function requireDefaultEndianness () {
+	if (hasRequiredDefaultEndianness) return defaultEndianness;
+	hasRequiredDefaultEndianness = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $Uint8Array = GetIntrinsic('%Uint8Array%', true);
+	var $Uint32Array = GetIntrinsic('%Uint32Array%', true);
+
+	var typedArrayBuffer = /*@__PURE__*/ requireTypedArrayBuffer();
+
+	var uInt32 = $Uint32Array && new $Uint32Array([0x12345678]);
+	var uInt8 = uInt32 && new $Uint8Array(typedArrayBuffer(uInt32));
+
+	defaultEndianness = uInt8
+		? uInt8[0] === 0x78
+			? 'little'
+			: uInt8[0] === 0x12
+				? 'big'
+				: uInt8[0] === 0x34
+					? 'mixed' // https://developer.mozilla.org/en-US/docs/Glossary/Endianness
+					: 'unknown' // ???
+		: 'indeterminate'; // no way to know
+	return defaultEndianness;
+}
+
+var GetValueFromBuffer;
+var hasRequiredGetValueFromBuffer;
+
+function requireGetValueFromBuffer () {
+	if (hasRequiredGetValueFromBuffer) return GetValueFromBuffer;
+	hasRequiredGetValueFromBuffer = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var isInteger = /*@__PURE__*/ requireIsInteger$1();
+	var $Uint8Array = GetIntrinsic('%Uint8Array%', true);
+
+	var $slice = callBound('Array.prototype.slice');
+
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+	var RawBytesToNumeric = requireRawBytesToNumeric();
+
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+	var isSharedArrayBuffer = /*@__PURE__*/ requireIsSharedArrayBuffer();
+	var safeConcat = /*@__PURE__*/ requireSafeArrayConcat();
+
+	var tableTAO = requireTypedArrayObjects();
+
+	var defaultEndianness = requireDefaultEndianness();
+
+	// https://262.ecma-international.org/15.0/#sec-getvaluefrombuffer
+
+	GetValueFromBuffer = function GetValueFromBuffer(arrayBuffer, byteIndex, type, isTypedArray, order) {
+		var isSAB = isSharedArrayBuffer(arrayBuffer);
+		if (!isArrayBuffer(arrayBuffer) && !isSAB) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must be an ArrayBuffer or a SharedArrayBuffer');
+		}
+
+		if (!isInteger(byteIndex)) {
+			throw new $TypeError('Assertion failed: `byteIndex` must be an integer');
+		}
+
+		if (typeof type !== 'string' || typeof tableTAO.size['$' + type] !== 'number') {
+			throw new $TypeError('Assertion failed: `type` must be one of ' + tableTAO.choices);
+		}
+
+		if (typeof isTypedArray !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isTypedArray` must be a boolean');
+		}
+
+		if (order !== 'SEQ-CST' && order !== 'UNORDERED') {
+			throw new $TypeError('Assertion failed: `order` must be either `SEQ-CST` or `UNORDERED`');
+		}
+
+		if (arguments.length > 5 && typeof arguments[5] !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isLittleEndian` must be a boolean, if present');
+		}
+
+		if (IsDetachedBuffer(arrayBuffer)) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` is detached'); // step 1
+		}
+
+		// 2. Assert: There are sufficient bytes in arrayBuffer starting at byteIndex to represent a value of type.
+
+		if (byteIndex < 0) {
+			throw new $TypeError('Assertion failed: `byteIndex` must be non-negative'); // step 3
+		}
+
+		// 4. Let block be arrayBuffer.[[ArrayBufferData]].
+
+		var elementSize = tableTAO.size['$' + type]; // step 5
+		if (!elementSize) {
+			throw new $TypeError('Assertion failed: `type` must be one of ' + tableTAO.choices);
+		}
+
+		var rawValue;
+		if (isSAB) { // step 6
+			/*
+			a. Let execution be the [[CandidateExecution]] field of the surrounding agent's Agent Record.
+			b. Let eventList be the [[EventList]] field of the element in execution.[[EventLists]] whose [[AgentSignifier]] is AgentSignifier().
+			c. If isTypedArray is true and type is "Int8", "Uint8", "Int16", "Uint16", "Int32", or "Uint32", let noTear be true; otherwise let noTear be false.
+			d. Let rawValue be a List of length elementSize of nondeterministically chosen byte values.
+			e. NOTE: In implementations, rawValue is the result of a non-atomic or atomic read instruction on the underlying hardware. The nondeterminism is a semantic prescription of the memory model to describe observable behaviour of hardware with weak consistency.
+			f. Let readEvent be ReadSharedMemory{ [[Order]]: order, [[NoTear]]: noTear, [[Block]]: block, [[ByteIndex]]: byteIndex, [[ElementSize]]: elementSize }.
+			g. Append readEvent to eventList.
+			h. Append Chosen Value Record { [[Event]]: readEvent, [[ChosenValue]]: rawValue } to execution.[[ChosenValues]].
+			*/
+			throw new $SyntaxError('SharedArrayBuffer is not supported by this implementation');
+		} else {
+			// 7. Let rawValue be a List of elementSize containing, in order, the elementSize sequence of bytes starting with block[byteIndex].
+			rawValue = $slice(new $Uint8Array(arrayBuffer, byteIndex), 0, elementSize); // step 6
+		}
+
+		// 8. If isLittleEndian is not present, set isLittleEndian to either true or false. The choice is implementation dependent and should be the alternative that is most efficient for the implementation. An implementation must use the same value each time this step is executed and the same value must be used for the corresponding step in the SetValueInBuffer abstract operation.
+		var isLittleEndian = arguments.length > 5 ? arguments[5] : defaultEndianness === 'little'; // step 8
+
+		var bytes = isLittleEndian
+			? $slice(safeConcat([0, 0, 0, 0, 0, 0, 0, 0], rawValue), -elementSize)
+			: $slice(safeConcat(rawValue, [0, 0, 0, 0, 0, 0, 0, 0]), 0, elementSize);
+
+		return RawBytesToNumeric(type, bytes, isLittleEndian);
+	};
+	return GetValueFromBuffer;
+}
+
+var SameValue;
+var hasRequiredSameValue;
+
+function requireSameValue () {
+	if (hasRequiredSameValue) return SameValue;
+	hasRequiredSameValue = 1;
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+
+	// http://262.ecma-international.org/5.1/#sec-9.12
+
+	SameValue = function SameValue(x, y) {
+		if (x === y) { // 0 === -0, but they are not identical.
+			if (x === 0) { return 1 / x === 1 / y; }
+			return true;
+		}
+		return $isNaN(x) && $isNaN(y);
+	};
+	return SameValue;
+}
+
+var _Set;
+var hasRequired_Set;
+
+function require_Set () {
+	if (hasRequired_Set) return _Set;
+	hasRequired_Set = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var isPropertyKey = requireIsPropertyKey$1();
+	var SameValue = requireSameValue();
+
+	// IE 9 does not throw in strict mode when writability/configurability/extensibility is violated
+	var noThrowOnStrictViolation = (function () {
+		try {
+			delete [].length;
+			return true;
+		} catch (e) {
+			return false;
+		}
+	}());
+
+	// https://262.ecma-international.org/6.0/#sec-set-o-p-v-throw
+
+	_Set = function Set(O, P, V, Throw) {
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: `O` must be an Object');
+		}
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: `P` must be a Property Key');
+		}
+		if (typeof Throw !== 'boolean') {
+			throw new $TypeError('Assertion failed: `Throw` must be a Boolean');
+		}
+		if (Throw) {
+			O[P] = V; // eslint-disable-line no-param-reassign
+			if (noThrowOnStrictViolation && !SameValue(O[P], V)) {
+				throw new $TypeError('Attempted to assign to readonly property.');
+			}
+			return true;
+		}
+		try {
+			O[P] = V; // eslint-disable-line no-param-reassign
+			return noThrowOnStrictViolation ? SameValue(O[P], V) : true;
+		} catch (e) {
+			return false;
+		}
+
+	};
+	return _Set;
+}
+
+var StringToBigInt;
+var hasRequiredStringToBigInt;
+
+function requireStringToBigInt () {
+	if (hasRequiredStringToBigInt) return StringToBigInt;
+	hasRequiredStringToBigInt = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+
+	// https://262.ecma-international.org/14.0/#sec-stringtobigint
+
+	StringToBigInt = function StringToBigInt(argument) {
+		if (typeof argument !== 'string') {
+			throw new $TypeError('`argument` must be a string');
+		}
+		if (!$BigInt) {
+			throw new $SyntaxError('BigInts are not supported in this environment');
+		}
+		try {
+			return $BigInt(argument);
+		} catch (e) {
+			return void undefined;
+		}
+	};
+	return StringToBigInt;
+}
+
+var isDateObject;
+var hasRequiredIsDateObject;
+
+function requireIsDateObject () {
+	if (hasRequiredIsDateObject) return isDateObject;
+	hasRequiredIsDateObject = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var getDay = callBound('Date.prototype.getDay');
+	/** @type {import('.')} */
+	var tryDateObject = function tryDateGetDayCall(value) {
+		try {
+			getDay(value);
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+
+	/** @type {(value: unknown) => string} */
+	var toStr = callBound('Object.prototype.toString');
+	var dateClass = '[object Date]';
+	var hasToStringTag = requireShams()();
+
+	/** @type {import('.')} */
+	isDateObject = function isDateObject(value) {
+		if (typeof value !== 'object' || value === null) {
+			return false;
+		}
+		return hasToStringTag ? tryDateObject(value) : toStr(value) === dateClass;
+	};
+	return isDateObject;
+}
+
+var isSymbol = {exports: {}};
+
+var isRegex;
+var hasRequiredIsRegex;
+
+function requireIsRegex () {
+	if (hasRequiredIsRegex) return isRegex;
+	hasRequiredIsRegex = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var hasToStringTag = requireShams()();
+	var hasOwn = /*@__PURE__*/ requireHasown();
+	var gOPD = /*@__PURE__*/ requireGopd();
+
+	/** @type {import('.')} */
+	var fn;
+
+	if (hasToStringTag) {
+		/** @type {(receiver: ThisParameterType<typeof RegExp.prototype.exec>, ...args: Parameters<typeof RegExp.prototype.exec>) => ReturnType<typeof RegExp.prototype.exec>} */
+		var $exec = callBound('RegExp.prototype.exec');
+		/** @type {object} */
+		var isRegexMarker = {};
+
+		var throwRegexMarker = function () {
+			throw isRegexMarker;
+		};
+		/** @type {{ toString(): never, valueOf(): never, [Symbol.toPrimitive]?(): never }} */
+		var badStringifier = {
+			toString: throwRegexMarker,
+			valueOf: throwRegexMarker
+		};
+
+		if (typeof Symbol.toPrimitive === 'symbol') {
+			badStringifier[Symbol.toPrimitive] = throwRegexMarker;
+		}
+
+		/** @type {import('.')} */
+		// @ts-expect-error TS can't figure out that the $exec call always throws
+		// eslint-disable-next-line consistent-return
+		fn = function isRegex(value) {
+			if (!value || typeof value !== 'object') {
+				return false;
+			}
+
+			// eslint-disable-next-line no-extra-parens
+			var descriptor = /** @type {NonNullable<typeof gOPD>} */ (gOPD)(/** @type {{ lastIndex?: unknown }} */ (value), 'lastIndex');
+			var hasLastIndexDataProperty = descriptor && hasOwn(descriptor, 'value');
+			if (!hasLastIndexDataProperty) {
+				return false;
+			}
+
+			try {
+				// eslint-disable-next-line no-extra-parens
+				$exec(value, /** @type {string} */ (/** @type {unknown} */ (badStringifier)));
+			} catch (e) {
+				return e === isRegexMarker;
+			}
+		};
+	} else {
+		/** @type {(receiver: ThisParameterType<typeof Object.prototype.toString>, ...args: Parameters<typeof Object.prototype.toString>) => ReturnType<typeof Object.prototype.toString>} */
+		var $toString = callBound('Object.prototype.toString');
+		/** @const @type {'[object RegExp]'} */
+		var regexClass = '[object RegExp]';
+
+		/** @type {import('.')} */
+		fn = function isRegex(value) {
+			// In older browsers, typeof regex incorrectly returns 'function'
+			if (!value || (typeof value !== 'object' && typeof value !== 'function')) {
+				return false;
+			}
+
+			return $toString(value) === regexClass;
+		};
+	}
+
+	isRegex = fn;
+	return isRegex;
+}
+
+var safeRegexTest;
+var hasRequiredSafeRegexTest;
+
+function requireSafeRegexTest () {
+	if (hasRequiredSafeRegexTest) return safeRegexTest;
+	hasRequiredSafeRegexTest = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var isRegex = requireIsRegex();
+
+	var $exec = callBound('RegExp.prototype.exec');
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	/** @type {import('.')} */
+	safeRegexTest = function regexTester(regex) {
+		if (!isRegex(regex)) {
+			throw new $TypeError('`regex` must be a RegExp');
+		}
+		return function test(s) {
+			return $exec(regex, s) !== null;
+		};
+	};
+	return safeRegexTest;
+}
+
+var hasRequiredIsSymbol;
+
+function requireIsSymbol () {
+	if (hasRequiredIsSymbol) return isSymbol.exports;
+	hasRequiredIsSymbol = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var $toString = callBound('Object.prototype.toString');
+	var hasSymbols = requireHasSymbols()();
+	var safeRegexTest = /*@__PURE__*/ requireSafeRegexTest();
+
+	if (hasSymbols) {
+		var $symToStr = callBound('Symbol.prototype.toString');
+		var isSymString = safeRegexTest(/^Symbol\(.*\)$/);
+
+		/** @type {(value: object) => value is Symbol} */
+		var isSymbolObject = function isRealSymbolObject(value) {
+			if (typeof value.valueOf() !== 'symbol') {
+				return false;
+			}
+			return isSymString($symToStr(value));
+		};
+
+		/** @type {import('.')} */
+		isSymbol.exports = function isSymbol(value) {
+			if (typeof value === 'symbol') {
+				return true;
+			}
+			if (!value || typeof value !== 'object' || $toString(value) !== '[object Symbol]') {
+				return false;
+			}
+			try {
+				return isSymbolObject(value);
+			} catch (e) {
+				return false;
+			}
+		};
+	} else {
+		/** @type {import('.')} */
+		isSymbol.exports = function isSymbol(value) {
+			// this environment does not support Symbols.
+			return false;
+		};
+	}
+	return isSymbol.exports;
+}
+
+var isPrimitive$1;
+var hasRequiredIsPrimitive$1;
+
+function requireIsPrimitive$1 () {
+	if (hasRequiredIsPrimitive$1) return isPrimitive$1;
+	hasRequiredIsPrimitive$1 = 1;
+
+	/** @import { primitive } from '../' */
+	/** @import { primitiveES5 } from '../es5' */
+
+	/** @type {<T extends primitive | primitiveES5>(value: unknown) => value is T} */
+	isPrimitive$1 = function isPrimitive(value) {
+		return value === null || (typeof value !== 'function' && typeof value !== 'object');
+	};
+	return isPrimitive$1;
+}
+
+var isPropertyKey;
+var hasRequiredIsPropertyKey;
+
+function requireIsPropertyKey () {
+	if (hasRequiredIsPropertyKey) return isPropertyKey;
+	hasRequiredIsPropertyKey = 1;
+
+	/** @type {import('./isPropertyKey')} */
+	isPropertyKey = function isPropertyKey(argument) {
+		return typeof argument === 'string' || typeof argument === 'symbol';
+	};
+	return isPropertyKey;
+}
+
+var GetV;
+var hasRequiredGetV;
+
+function requireGetV () {
+	if (hasRequiredGetV) return GetV;
+	hasRequiredGetV = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var inspect = /*@__PURE__*/ requireObjectInspect();
+
+	var isPropertyKey = requireIsPropertyKey();
+
+	// https://262.ecma-international.org/6.0/#sec-getv
+
+	/** @type {import('./GetV')} */
+	GetV = function GetV(V, P) {
+		// 7.3.2.1
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: P is not a Property Key, got ' + inspect(P));
+		}
+
+		// 7.3.2.2-3
+		// var O = ToObject(V);
+
+		// 7.3.2.4
+		return /** @type {Record<typeof P, unknown>} */ (V)[P]; // O.[[Get]](P, V)
+	};
+	return GetV;
+}
+
+var GetMethod;
+var hasRequiredGetMethod;
+
+function requireGetMethod () {
+	if (hasRequiredGetMethod) return GetMethod;
+	hasRequiredGetMethod = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var isCallable = requireIsCallable$2();
+
+	var inspect = /*@__PURE__*/ requireObjectInspect();
+
+	var GetV = requireGetV();
+	var isPropertyKey = requireIsPropertyKey();
+
+	// https://262.ecma-international.org/6.0/#sec-getmethod
+
+	/** @type {import('./GetMethod')} */
+	GetMethod = function GetMethod(O, P) {
+		// 7.3.9.1
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: P is not a Property Key');
+		}
+
+		// 7.3.9.2
+		var func = GetV(O, P);
+
+		// 7.3.9.4
+		if (func == null) {
+			return void 0;
+		}
+
+		// 7.3.9.5
+		if (!isCallable(func)) {
+			throw new $TypeError(inspect(P) + ' is not a function: ' + inspect(func));
+		}
+
+		// 7.3.9.6
+		return func;
+	};
+	return GetMethod;
+}
+
+var es2015;
+var hasRequiredEs2015;
+
+function requireEs2015 () {
+	if (hasRequiredEs2015) return es2015;
+	hasRequiredEs2015 = 1;
+
+	var hasSymbols = typeof Symbol === 'function' && typeof Symbol.iterator === 'symbol';
+
+	var isCallable = requireIsCallable$2();
+	var isDate = /*@__PURE__*/ requireIsDateObject();
+	var isSymbol = requireIsSymbol();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var isPrimitive = requireIsPrimitive$1();
+
+	/** @import { primitiveES6 } from './es2015' */
+
+	/** @type {(O: { valueOf?: () => unknown, toString?: () => unknown }, hint: 'number' | 'string') => primitiveES6} */
+	function OrdinaryToPrimitive(O, hint) {
+		if (typeof O === 'undefined' || O === null) {
+			throw new $TypeError('Cannot call method on ' + O);
+		}
+		if (typeof hint !== 'string' || (hint !== 'number' && hint !== 'string')) {
+			throw new $TypeError('hint must be "string" or "number"');
+		}
+		/** @type {('toString' | 'valueOf')[]} */
+		var methodNames = hint === 'string' ? ['toString', 'valueOf'] : ['valueOf', 'toString'];
+		var method, result, i;
+		for (i = 0; i < methodNames.length; ++i) {
+			method = O[methodNames[i]];
+			if (isCallable(method)) {
+				result = method.call(O);
+				if (isPrimitive(result)) {
+					return /** @type {primitiveES6} */ (result);
+				}
+			}
+		}
+		throw new $TypeError('No default value');
+	}
+
+	var GetMethod = /*@__PURE__*/ requireGetMethod();
+
+	/** @type {import('./es2015')} */
+	// http://www.ecma-international.org/ecma-262/6.0/#sec-toprimitive
+	es2015 = function ToPrimitive(input) {
+		if (isPrimitive(input)) {
+			return /** @type {primitiveES6} */ (input);
+		}
+		/** @type {'default' | 'string' | 'number'} */
+		var hint = 'default';
+		if (arguments.length > 1) {
+			if (arguments[1] === String) {
+				hint = 'string';
+			} else if (arguments[1] === Number) {
+				hint = 'number';
+			}
+		}
+
+		var exoticToPrim;
+		if (hasSymbols) {
+			if (Symbol.toPrimitive) {
+
+				exoticToPrim = GetMethod(
+					/** @type {{ [k in SymbolConstructor['toPrimitive']]?: Function }} */
+					(input),
+					Symbol.toPrimitive
+				);
+			} else if (isSymbol(input)) {
+				exoticToPrim = Symbol.prototype.valueOf;
+			}
+		}
+		if (typeof exoticToPrim !== 'undefined') {
+			var result = exoticToPrim.call(input, hint);
+			if (isPrimitive(result)) {
+				return /** @type {primitiveES6} */ (result);
+			}
+			throw new $TypeError('unable to convert exotic object to primitive');
+		}
+		if (hint === 'default' && (isDate(input) || isSymbol(input))) {
+			hint = /** @type {const} */ ('string');
+		}
+
+		return OrdinaryToPrimitive(input, hint === 'default' ? 'number' : hint);
+	};
+	return es2015;
+}
+
+var ToPrimitive;
+var hasRequiredToPrimitive;
+
+function requireToPrimitive () {
+	if (hasRequiredToPrimitive) return ToPrimitive;
+	hasRequiredToPrimitive = 1;
+
+	var toPrimitive = requireEs2015();
+
+	// https://262.ecma-international.org/6.0/#sec-toprimitive
+
+	ToPrimitive = function ToPrimitive(input) {
+		if (arguments.length > 1) {
+			return toPrimitive(input, arguments[1]);
+		}
+		return toPrimitive(input);
+	};
+	return ToPrimitive;
+}
+
+var ToBigInt;
+var hasRequiredToBigInt;
+
+function requireToBigInt () {
+	if (hasRequiredToBigInt) return ToBigInt;
+	hasRequiredToBigInt = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+	var $Number = GetIntrinsic('%Number%');
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+
+	var StringToBigInt = requireStringToBigInt();
+	var ToPrimitive = requireToPrimitive();
+
+	// https://262.ecma-international.org/13.0/#sec-tobigint
+
+	ToBigInt = function ToBigInt(argument) {
+		if (!$BigInt) {
+			throw new $SyntaxError('BigInts are not supported in this environment');
+		}
+
+		var prim = ToPrimitive(argument, $Number);
+
+		if (prim == null) {
+			throw new $TypeError('Cannot convert null or undefined to a BigInt');
+		}
+
+		if (typeof prim === 'boolean') {
+			return prim ? $BigInt(1) : $BigInt(0);
+		}
+
+		if (typeof prim === 'number') {
+			throw new $TypeError('Cannot convert a Number value to a BigInt');
+		}
+
+		if (typeof prim === 'string') {
+			var n = StringToBigInt(prim);
+			if (typeof n === 'undefined') {
+				throw new $TypeError('Failed to parse String to BigInt');
+			}
+			return n;
+		}
+
+		if (typeof prim === 'symbol') {
+			throw new $TypeError('Cannot convert a Symbol value to a BigInt');
+		}
+
+		if (typeof prim !== 'bigint') {
+			throw new $SyntaxError('Assertion failed: unknown primitive type');
+		}
+
+		return prim;
+	};
+	return ToBigInt;
+}
+
+var remainder;
+var hasRequiredRemainder;
+
+function requireRemainder () {
+	if (hasRequiredRemainder) return remainder;
+	hasRequiredRemainder = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+	var $RangeError = /*@__PURE__*/ requireRange();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var zero = $BigInt && $BigInt(0);
+
+	// https://262.ecma-international.org/11.0/#sec-numeric-types-bigint-remainder
+
+	remainder = function BigIntRemainder(n, d) {
+		if (typeof n !== 'bigint' || typeof d !== 'bigint') {
+			throw new $TypeError('Assertion failed: `n` and `d` arguments must be BigInts');
+		}
+
+		if (d === zero) {
+			throw new $RangeError('Division by zero');
+		}
+
+		if (n === zero) {
+			return zero;
+		}
+
+		// shortcut for the actual spec mechanics
+		return n % d;
+	};
+	return remainder;
+}
+
+var modBigInt;
+var hasRequiredModBigInt;
+
+function requireModBigInt () {
+	if (hasRequiredModBigInt) return modBigInt;
+	hasRequiredModBigInt = 1;
+
+	modBigInt = function bigIntMod(BigIntRemainder, bigint, modulo) {
+		var remain = BigIntRemainder(bigint, modulo);
+		return remain >= 0 ? remain : remain + modulo;
+	};
+	return modBigInt;
+}
+
+var ToBigInt64;
+var hasRequiredToBigInt64;
+
+function requireToBigInt64 () {
+	if (hasRequiredToBigInt64) return ToBigInt64;
+	hasRequiredToBigInt64 = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+	var $pow = /*@__PURE__*/ requirePow();
+
+	var ToBigInt = requireToBigInt();
+	var BigIntRemainder = requireRemainder();
+
+	var modBigInt = requireModBigInt();
+
+	// BigInt(2**63), but node v10.4-v10.8 have a bug where you can't `BigInt(x)` anything larger than MAX_SAFE_INTEGER
+	var twoSixtyThree = $BigInt && (BigInt($pow(2, 32)) * BigInt($pow(2, 31)));
+
+	// BigInt(2**64), but node v10.4-v10.8 have a bug where you can't `BigInt(x)` anything larger than MAX_SAFE_INTEGER
+	var twoSixtyFour = $BigInt && (BigInt($pow(2, 32)) * BigInt($pow(2, 32)));
+
+	// https://262.ecma-international.org/11.0/#sec-tobigint64
+
+	ToBigInt64 = function ToBigInt64(argument) {
+		var n = ToBigInt(argument);
+		var int64bit = modBigInt(BigIntRemainder, n, twoSixtyFour);
+		return int64bit >= twoSixtyThree ? int64bit - twoSixtyFour : int64bit;
+	};
+	return ToBigInt64;
+}
+
+var ToBigUint64;
+var hasRequiredToBigUint64;
+
+function requireToBigUint64 () {
+	if (hasRequiredToBigUint64) return ToBigUint64;
+	hasRequiredToBigUint64 = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+
+	var $pow = /*@__PURE__*/ requirePow();
+
+	var ToBigInt = requireToBigInt();
+	var BigIntRemainder = requireRemainder();
+
+	var modBigInt = requireModBigInt();
+
+	// BigInt(2**64), but node v10.4-v10.8 have a bug where you can't `BigInt(x)` anything larger than MAX_SAFE_INTEGER
+	var twoSixtyFour = $BigInt && (BigInt($pow(2, 32)) * BigInt($pow(2, 32)));
+
+	// https://262.ecma-international.org/11.0/#sec-tobiguint64
+
+	ToBigUint64 = function ToBigUint64(argument) {
+		var n = ToBigInt(argument);
+		var int64bit = modBigInt(BigIntRemainder, n, twoSixtyFour);
+		return int64bit;
+	};
+	return ToBigUint64;
+}
+
+var mod$1;
+var hasRequiredMod$1;
+
+function requireMod$1 () {
+	if (hasRequiredMod$1) return mod$1;
+	hasRequiredMod$1 = 1;
+
+	var $floor = requireFloor$1();
+
+	/** @type {import('./mod')} */
+	mod$1 = function mod(number, modulo) {
+		var remain = number % modulo;
+		return $floor(remain >= 0 ? remain : remain + modulo);
+	};
+	return mod$1;
+}
+
+var mod;
+var hasRequiredMod;
+
+function requireMod () {
+	if (hasRequiredMod) return mod;
+	hasRequiredMod = 1;
+
+	// TODO, semver-major: delete
+	mod = /*@__PURE__*/ requireMod$1();
+	return mod;
+}
+
+var modulo;
+var hasRequiredModulo;
+
+function requireModulo () {
+	if (hasRequiredModulo) return modulo;
+	hasRequiredModulo = 1;
+
+	var mod = requireMod();
+
+	// https://262.ecma-international.org/5.1/#sec-5.2
+
+	modulo = function modulo(x, y) {
+		return mod(x, y);
+	};
+	return modulo;
+}
+
+var isPrimitive;
+var hasRequiredIsPrimitive;
+
+function requireIsPrimitive () {
+	if (hasRequiredIsPrimitive) return isPrimitive;
+	hasRequiredIsPrimitive = 1;
+
+	isPrimitive = function isPrimitive(value) {
+		return value === null || (typeof value !== 'function' && typeof value !== 'object');
+	};
+	return isPrimitive;
+}
+
+var RequireObjectCoercible;
+var hasRequiredRequireObjectCoercible;
+
+function requireRequireObjectCoercible () {
+	if (hasRequiredRequireObjectCoercible) return RequireObjectCoercible;
+	hasRequiredRequireObjectCoercible = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	/** @type {import('./RequireObjectCoercible')} */
+	RequireObjectCoercible = function RequireObjectCoercible(value) {
+		if (value == null) {
+			throw new $TypeError((arguments.length > 0 && arguments[1]) || ('Cannot call method on ' + value));
+		}
+		return value;
+	};
+	return RequireObjectCoercible;
+}
+
+var ToString;
+var hasRequiredToString;
+
+function requireToString () {
+	if (hasRequiredToString) return ToString;
+	hasRequiredToString = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $String = GetIntrinsic('%String%');
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	// https://262.ecma-international.org/6.0/#sec-tostring
+
+	ToString = function ToString(argument) {
+		if (typeof argument === 'symbol') {
+			throw new $TypeError('Cannot convert a Symbol value to a string');
+		}
+		return $String(argument);
+	};
+	return ToString;
+}
+
+var implementation$3;
+var hasRequiredImplementation$3;
+
+function requireImplementation$3 () {
+	if (hasRequiredImplementation$3) return implementation$3;
+	hasRequiredImplementation$3 = 1;
+
+	var RequireObjectCoercible = /*@__PURE__*/ requireRequireObjectCoercible();
+	var ToString = /*@__PURE__*/ requireToString();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var safeRegexTester = /*@__PURE__*/ requireSafeRegexTest();
+
+	var $replace = callBound('String.prototype.replace');
+	var $charAt = callBound('String.prototype.charAt');
+	var $slice = callBound('String.prototype.slice');
+
+	var mvsIsWS = (/^\s$/).test('\u180E');
+	/* eslint-disable no-control-regex */
+	var leftWhitespace = mvsIsWS
+		? /^[\x09\x0A\x0B\x0C\x0D\x20\xA0\u1680\u180E\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000\u2028\u2029\uFEFF]+/
+		: /^[\x09\x0A\x0B\x0C\x0D\x20\xA0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000\u2028\u2029\uFEFF]+/;
+	var isWhitespace = safeRegexTester(mvsIsWS
+		? /[\x09\x0A\x0B\x0C\x0D\x20\xA0\u1680\u180E\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000\u2028\u2029\uFEFF]$/
+		: /[\x09\x0A\x0B\x0C\x0D\x20\xA0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000\u2028\u2029\uFEFF]$/);
+	/* eslint-enable no-control-regex */
+
+	implementation$3 = function trim() {
+		var S = $replace(ToString(RequireObjectCoercible(this)), leftWhitespace, '');
+		// scan back for the trailing whitespace boundary; a `$`-anchored regexp is quadratic on large internal whitespace runs
+		var end = S.length;
+		while (end > 0 && isWhitespace($charAt(S, end - 1))) {
+			end -= 1;
+		}
+		return $slice(S, 0, end);
+	};
+	return implementation$3;
+}
+
+var polyfill$3;
+var hasRequiredPolyfill$3;
+
+function requirePolyfill$3 () {
+	if (hasRequiredPolyfill$3) return polyfill$3;
+	hasRequiredPolyfill$3 = 1;
+
+	var implementation = requireImplementation$3();
+
+	var zeroWidthSpace = '\u200b';
+	var mongolianVowelSeparator = '\u180E';
+
+	polyfill$3 = function getPolyfill() {
+		if (
+			String.prototype.trim
+			&& zeroWidthSpace.trim() === zeroWidthSpace
+			&& mongolianVowelSeparator.trim() === mongolianVowelSeparator
+			&& ('_' + mongolianVowelSeparator).trim() === ('_' + mongolianVowelSeparator)
+			&& (mongolianVowelSeparator + '_').trim() === (mongolianVowelSeparator + '_')
+		) {
+			return String.prototype.trim;
+		}
+		return implementation;
+	};
+	return polyfill$3;
+}
+
+var shim$2;
+var hasRequiredShim$2;
+
+function requireShim$2 () {
+	if (hasRequiredShim$2) return shim$2;
+	hasRequiredShim$2 = 1;
+
+	var supportsDescriptors = /*@__PURE__*/ requireHasPropertyDescriptors()();
+	var defineDataProperty = /*@__PURE__*/ requireDefineDataProperty();
+
+	var getPolyfill = requirePolyfill$3();
+
+	shim$2 = function shimStringTrim() {
+		var polyfill = getPolyfill();
+
+		if (String.prototype.trim !== polyfill) {
+			if (supportsDescriptors) {
+				defineDataProperty(String.prototype, 'trim', polyfill, true);
+			} else {
+				defineDataProperty(String.prototype, 'trim', polyfill);
+			}
+		}
+
+		return polyfill;
+	};
+	return shim$2;
+}
+
+var string_prototype_trim;
+var hasRequiredString_prototype_trim;
+
+function requireString_prototype_trim () {
+	if (hasRequiredString_prototype_trim) return string_prototype_trim;
+	hasRequiredString_prototype_trim = 1;
+
+	var callBind = requireCallBind();
+	var define = requireDefineProperties();
+	var RequireObjectCoercible = /*@__PURE__*/ requireRequireObjectCoercible();
+
+	var implementation = requireImplementation$3();
+	var getPolyfill = requirePolyfill$3();
+	var shim = requireShim$2();
+
+	var bound = callBind(getPolyfill());
+	var boundMethod = function trim(receiver) {
+		RequireObjectCoercible(receiver);
+		return bound(receiver);
+	};
+
+	define(boundMethod, {
+		getPolyfill: getPolyfill,
+		implementation: implementation,
+		shim: shim
+	});
+
+	string_prototype_trim = boundMethod;
+	return string_prototype_trim;
+}
+
+var StringToNumber;
+var hasRequiredStringToNumber;
+
+function requireStringToNumber () {
+	if (hasRequiredStringToNumber) return StringToNumber;
+	hasRequiredStringToNumber = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $RegExp = GetIntrinsic('%RegExp%');
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $parseInteger = GetIntrinsic('%parseInt%');
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var regexTester = /*@__PURE__*/ requireSafeRegexTest();
+
+	var $strSlice = callBound('String.prototype.slice');
+	var isBinary = regexTester(/^0b[01]+$/i);
+	var isOctal = regexTester(/^0o[0-7]+$/i);
+	var isInvalidHexLiteral = regexTester(/^[-+]0x[0-9a-f]+$/i);
+	var nonWS = ['\u0085', '\u200b', '\ufffe'].join('');
+	var nonWSregex = new $RegExp('[' + nonWS + ']', 'g');
+	var hasNonWS = regexTester(nonWSregex);
+
+	var $trim = requireString_prototype_trim();
+
+	// https://262.ecma-international.org/13.0/#sec-stringtonumber
+
+	StringToNumber = function StringToNumber(argument) {
+		if (typeof argument !== 'string') {
+			throw new $TypeError('Assertion failed: `argument` is not a String');
+		}
+		if (isBinary(argument)) {
+			return +$parseInteger($strSlice(argument, 2), 2);
+		}
+		if (isOctal(argument)) {
+			return +$parseInteger($strSlice(argument, 2), 8);
+		}
+		if (hasNonWS(argument) || isInvalidHexLiteral(argument)) {
+			return NaN;
+		}
+		var trimmed = $trim(argument);
+		if (trimmed !== argument) {
+			return StringToNumber(trimmed);
+		}
+		return +argument;
+	};
+	return StringToNumber;
+}
+
+var ToNumber;
+var hasRequiredToNumber;
+
+function requireToNumber () {
+	if (hasRequiredToNumber) return ToNumber;
+	hasRequiredToNumber = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var $Number = GetIntrinsic('%Number%');
+	var isPrimitive = requireIsPrimitive();
+
+	var ToPrimitive = requireToPrimitive();
+	var StringToNumber = requireStringToNumber();
+
+	// https://262.ecma-international.org/13.0/#sec-tonumber
+
+	ToNumber = function ToNumber(argument) {
+		var value = isPrimitive(argument) ? argument : ToPrimitive(argument, $Number);
+		if (typeof value === 'symbol') {
+			throw new $TypeError('Cannot convert a Symbol value to a number');
+		}
+		if (typeof value === 'bigint') {
+			throw new $TypeError('Conversion from \'BigInt\' to \'number\' is not allowed.');
+		}
+		if (typeof value === 'string') {
+			return StringToNumber(value);
+		}
+		return +value;
+	};
+	return ToNumber;
+}
+
+var floor;
+var hasRequiredFloor;
+
+function requireFloor () {
+	if (hasRequiredFloor) return floor;
+	hasRequiredFloor = 1;
+
+	// var modulo = require('./modulo');
+	var $floor = requireFloor$1();
+
+	// http://262.ecma-international.org/11.0/#eqn-floor
+
+	floor = function floor(x) {
+		// return x - modulo(x, 1);
+		if (typeof x === 'bigint') {
+			return x;
+		}
+		return $floor(x);
+	};
+	return floor;
+}
+
+var truncate;
+var hasRequiredTruncate;
+
+function requireTruncate () {
+	if (hasRequiredTruncate) return truncate;
+	hasRequiredTruncate = 1;
+
+	var floor = requireFloor();
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	// https://262.ecma-international.org/14.0/#eqn-truncate
+
+	truncate = function truncate(x) {
+		if (typeof x !== 'number' && typeof x !== 'bigint') {
+			throw new $TypeError('argument must be a Number or a BigInt');
+		}
+		var result = x < 0 ? -floor(-x) : floor(x);
+		return result === 0 ? 0 : result; // in the spec, these are math values, so we filter out -0 here
+	};
+	return truncate;
+}
+
+var ToInt16;
+var hasRequiredToInt16;
+
+function requireToInt16 () {
+	if (hasRequiredToInt16) return ToInt16;
+	hasRequiredToInt16 = 1;
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-toint16
+
+	var two16 = 0x10000; // Math.pow(2, 16);
+
+	ToInt16 = function ToInt16(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int16bit = modulo(int, two16);
+		return int16bit >= 0x8000 ? int16bit - two16 : int16bit;
+	};
+	return ToInt16;
+}
+
+var ToInt32;
+var hasRequiredToInt32;
+
+function requireToInt32 () {
+	if (hasRequiredToInt32) return ToInt32;
+	hasRequiredToInt32 = 1;
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-toint32
+
+	var two31 = 0x80000000; // Math.pow(2, 31);
+	var two32 = 0x100000000; // Math.pow(2, 32);
+
+	ToInt32 = function ToInt32(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int32bit = modulo(int, two32);
+		var result = int32bit >= two31 ? int32bit - two32 : int32bit;
+		return result === 0 ? 0 : result; // in the spec, these are math values, so we filter out -0 here
+	};
+	return ToInt32;
+}
+
+var ToInt8;
+var hasRequiredToInt8;
+
+function requireToInt8 () {
+	if (hasRequiredToInt8) return ToInt8;
+	hasRequiredToInt8 = 1;
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-toint8
+
+	ToInt8 = function ToInt8(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int8bit = modulo(int, 0x100);
+		return int8bit >= 0x80 ? int8bit - 0x100 : int8bit;
+	};
+	return ToInt8;
+}
+
+var ToUint16;
+var hasRequiredToUint16;
+
+function requireToUint16 () {
+	if (hasRequiredToUint16) return ToUint16;
+	hasRequiredToUint16 = 1;
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-touint16
+
+	var two16 = 0x10000; // Math.pow(2, 16)
+
+	ToUint16 = function ToUint16(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int16bit = modulo(int, two16);
+		return int16bit === 0 ? 0 : int16bit; // in the spec, these are math values, so we filter out -0 here
+	};
+	return ToUint16;
+}
+
+var ToUint32;
+var hasRequiredToUint32;
+
+function requireToUint32 () {
+	if (hasRequiredToUint32) return ToUint32;
+	hasRequiredToUint32 = 1;
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-touint32
+
+	var two32 = 0x100000000; // Math.pow(2, 32);
+
+	ToUint32 = function ToUint32(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int32bit = modulo(int, two32);
+		return int32bit === 0 ? 0 : int32bit; // in the spec, these are math values, so we filter out -0 here
+	};
+	return ToUint32;
+}
+
+var ToUint8;
+var hasRequiredToUint8;
+
+function requireToUint8 () {
+	if (hasRequiredToUint8) return ToUint8;
+	hasRequiredToUint8 = 1;
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+
+	var modulo = requireModulo();
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	// https://262.ecma-international.org/14.0/#sec-touint8
+
+	ToUint8 = function ToUint8(argument) {
+		var number = ToNumber(argument);
+		if (!isFinite(number) || number === 0) {
+			return 0;
+		}
+		var int = truncate(number);
+		var int8bit = modulo(int, 0x100);
+		return int8bit;
+	};
+	return ToUint8;
+}
+
+var clamp;
+var hasRequiredClamp;
+
+function requireClamp () {
+	if (hasRequiredClamp) return clamp;
+	hasRequiredClamp = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var max = /*@__PURE__*/ requireMax();
+	var min = /*@__PURE__*/ requireMin();
+
+	// https://262.ecma-international.org/12.0/#clamping
+
+	clamp = function clamp(x, lower, upper) {
+		if (typeof x !== 'number' || typeof lower !== 'number' || typeof upper !== 'number' || !(lower <= upper)) {
+			throw new $TypeError('Assertion failed: all three arguments must be MVs, and `lower` must be `<= upper`');
+		}
+		return min(max(lower, x), upper);
+	};
+	return clamp;
+}
+
+var ToUint8Clamp;
+var hasRequiredToUint8Clamp;
+
+function requireToUint8Clamp () {
+	if (hasRequiredToUint8Clamp) return ToUint8Clamp;
+	hasRequiredToUint8Clamp = 1;
+
+	var clamp = requireClamp();
+
+	var ToNumber = requireToNumber();
+	var floor = requireFloor();
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+
+	// https://262.ecma-international.org/15.0/#sec-touint8clamp
+
+	ToUint8Clamp = function ToUint8Clamp(argument) {
+		var number = ToNumber(argument); // step 1
+
+		if ($isNaN(number)) { return 0; } // step 2
+
+		var clamped = clamp(number, 0, 255); // step 4
+
+		var f = floor(clamped); // step 5
+
+		if (clamped < (f + 0.5)) { return f; } // step 6
+
+		if (clamped > (f + 0.5)) { return f + 1; } // step 7
+
+		return f % 2 === 0 ? f : f + 1; // step 8
+	};
+	return ToUint8Clamp;
+}
+
+var isNegativeZero;
+var hasRequiredIsNegativeZero;
+
+function requireIsNegativeZero () {
+	if (hasRequiredIsNegativeZero) return isNegativeZero;
+	hasRequiredIsNegativeZero = 1;
+
+	/** @type {import('./isNegativeZero')} */
+	isNegativeZero = function isNegativeZero(x) {
+		return x === 0 && 1 / x === 1 / -0;
+	};
+	return isNegativeZero;
+}
+
+var valueToFloat16Bytes;
+var hasRequiredValueToFloat16Bytes;
+
+function requireValueToFloat16Bytes () {
+	if (hasRequiredValueToFloat16Bytes) return valueToFloat16Bytes;
+	hasRequiredValueToFloat16Bytes = 1;
+
+	var $abs = requireAbs();
+	var $floor = requireFloor$1();
+	var $pow = /*@__PURE__*/ requirePow();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+	var isNaN = /*@__PURE__*/ require_isNaN$1();
+	var isNegativeZero = /*@__PURE__*/ requireIsNegativeZero();
+
+	var maxFiniteFloat16 = 65504; // 2**16 - 2**5
+
+	valueToFloat16Bytes = function valueToFloat16Bytes(value, isLittleEndian) {
+		// NaN → exponent=all-ones, mantissa MSB=1 → 0x7e00
+		if (isNaN(value)) {
+			return isLittleEndian
+				? [0x00, 0x7e]
+				: [0x7e, 0x00];
+		}
+
+		var leastSig;
+
+		// ±0 → just the sign bit
+		if (value === 0) {
+			leastSig = isNegativeZero(value) ? 0x80 : 0x00;
+			return isLittleEndian
+				? [0x00, leastSig]
+				: [leastSig, 0x00];
+		}
+
+		// ±∞ → exponent=all-ones, mantissa=0 → 0x7c00 or 0xfc00
+		if ($abs(value) > maxFiniteFloat16 || !isFinite(value)) {
+			leastSig = value < 0 ? 0xfc : 0x7c;
+			return isLittleEndian
+				? [0x00, leastSig]
+				: [leastSig, 0x00];
+		}
+
+		var sign = value < 0 ? 1 : 0;
+		value = $abs(value); // eslint-disable-line no-param-reassign
+
+		// normalize to [1,2)
+		var exponent = 0;
+		while (value >= 2) {
+			exponent += 1;
+			value /= 2; // eslint-disable-line no-param-reassign
+		}
+		while (value < 1) {
+			exponent -= 1;
+			value *= 2; // eslint-disable-line no-param-reassign
+		}
+
+		// build mantissa (10 bits)
+		var mantissa = value - 1;
+		mantissa *= $pow(2, 10) + 0.5;
+		mantissa = $floor(mantissa);
+
+		// apply bias (15) and shift into place
+		exponent += 15;
+		exponent <<= 10;
+
+		// pack sign, exponent, mantissa
+		var result = (sign << 15) | exponent | mantissa;
+
+		// split into two bytes
+		var byte0 = result & 0xFF;
+		result >>= 8;
+		var byte1 = result & 0xFF;
+
+		return isLittleEndian
+			? [byte0, byte1]
+			: [byte1, byte0];
+	};
+	return valueToFloat16Bytes;
+}
+
+var valueToFloat32Bytes;
+var hasRequiredValueToFloat32Bytes;
+
+function requireValueToFloat32Bytes () {
+	if (hasRequiredValueToFloat32Bytes) return valueToFloat32Bytes;
+	hasRequiredValueToFloat32Bytes = 1;
+
+	var $abs = requireAbs();
+	var $floor = requireFloor$1();
+	var $pow = /*@__PURE__*/ requirePow();
+
+	var isFinite = /*@__PURE__*/ require_isFinite();
+	var isNaN = /*@__PURE__*/ require_isNaN$1();
+	var isNegativeZero = /*@__PURE__*/ requireIsNegativeZero();
+
+	var maxFiniteFloat32 = 3.4028234663852886e+38; // roughly 2 ** 128 - 1
+
+	valueToFloat32Bytes = function valueToFloat32Bytes(value, isLittleEndian) {
+		if (isNaN(value)) {
+			return isLittleEndian ? [0, 0, 192, 127] : [127, 192, 0, 0]; // hardcoded
+		}
+
+		var leastSig;
+
+		if (value === 0) {
+			leastSig = isNegativeZero(value) ? 0x80 : 0;
+			return isLittleEndian ? [0, 0, 0, leastSig] : [leastSig, 0, 0, 0];
+		}
+
+		if ($abs(value) > maxFiniteFloat32 || !isFinite(value)) {
+			leastSig = value < 0 ? 255 : 127;
+			return isLittleEndian ? [0, 0, 128, leastSig] : [leastSig, 128, 0, 0];
+		}
+
+		var sign = value < 0 ? 1 : 0;
+		value = $abs(value); // eslint-disable-line no-param-reassign
+
+		var exponent = 0;
+		while (value >= 2) {
+			exponent += 1;
+			value /= 2; // eslint-disable-line no-param-reassign
+		}
+
+		while (value < 1) {
+			exponent -= 1;
+			value *= 2; // eslint-disable-line no-param-reassign
+		}
+
+		var mantissa = value - 1;
+		mantissa *= $pow(2, 23) + 0.5;
+		mantissa = $floor(mantissa);
+
+		exponent += 127;
+		exponent <<= 23;
+
+		var result = (sign << 31)
+	        | exponent
+	        | mantissa;
+
+		var byte0 = result & 255;
+		result >>= 8;
+		var byte1 = result & 255;
+		result >>= 8;
+		var byte2 = result & 255;
+		result >>= 8;
+		var byte3 = result & 255;
+
+		if (isLittleEndian) {
+			return [byte0, byte1, byte2, byte3];
+		}
+		return [byte3, byte2, byte1, byte0];
+	};
+	return valueToFloat32Bytes;
+}
+
+var fractionToBinaryString;
+var hasRequiredFractionToBinaryString;
+
+function requireFractionToBinaryString () {
+	if (hasRequiredFractionToBinaryString) return fractionToBinaryString;
+	hasRequiredFractionToBinaryString = 1;
+
+	var MAX_ITER = 1075; // 1023+52 (subnormals) => BIAS+NUM_SIGNFICAND_BITS-1
+	var maxBits = 54; // only 53 bits for fraction
+
+	fractionToBinaryString = function fractionToBitString(x) {
+		var str = '';
+		if (x === 0) {
+			return str;
+		}
+		var j = MAX_ITER;
+
+		var y;
+		// Each time we multiply by 2 and find a ones digit, add a '1'; otherwise, add a '0'..
+		for (var i = 0; i < MAX_ITER; i += 1) {
+			y = x * 2;
+			if (y >= 1) {
+				x = y - 1; // eslint-disable-line no-param-reassign
+				str += '1';
+				if (j === MAX_ITER) {
+					j = i; // first 1
+				}
+			} else {
+				x = y; // eslint-disable-line no-param-reassign
+				str += '0';
+			}
+			// Stop when we have no more decimals to process or in the event we found a fraction which cannot be represented in a finite number of bits...
+			if (y === 1 || i - j > maxBits) {
+				return str;
+			}
+		}
+		return str;
+	};
+	return fractionToBinaryString;
+}
+
+var intToBinaryString;
+var hasRequiredIntToBinaryString;
+
+function requireIntToBinaryString () {
+	if (hasRequiredIntToBinaryString) return intToBinaryString;
+	hasRequiredIntToBinaryString = 1;
+
+	var $floor = requireFloor$1();
+
+	// https://runestone.academy/ns/books/published/pythonds/BasicDS/ConvertingDecimalNumberstoBinaryNumbers.html#:~:text=The%20Divide%20by%202%20algorithm,have%20a%20remainder%20of%200
+
+	intToBinaryString = function intToBinaryString(x) {
+		var str = '';
+		var y;
+
+		while (x > 0) {
+			y = x / 2;
+			x = $floor(y); // eslint-disable-line no-param-reassign
+			if (y === x) {
+				str = '0' + str;
+			} else {
+				str = '1' + str;
+			}
+		}
+		return str;
+	};
+	return intToBinaryString;
+}
+
+var _isNaN;
+var hasRequired_isNaN;
+
+function require_isNaN () {
+	if (hasRequired_isNaN) return _isNaN;
+	hasRequired_isNaN = 1;
+
+	_isNaN = Number.isNaN || function isNaN(a) {
+		return a !== a;
+	};
+	return _isNaN;
+}
+
+var valueToFloat64Bytes;
+var hasRequiredValueToFloat64Bytes;
+
+function requireValueToFloat64Bytes () {
+	if (hasRequiredValueToFloat64Bytes) return valueToFloat64Bytes;
+	hasRequiredValueToFloat64Bytes = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $parseInt = GetIntrinsic('%parseInt%');
+	var $abs = requireAbs();
+	var $floor = requireFloor$1();
+	var isFinite = /*@__PURE__*/ require_isFinite();
+	var isNegativeZero = /*@__PURE__*/ requireIsNegativeZero();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $strIndexOf = callBound('String.prototype.indexOf');
+	var $strSlice = callBound('String.prototype.slice');
+
+	var fractionToBitString = requireFractionToBinaryString();
+	var intToBinString = requireIntToBinaryString();
+	var isNaN = require_isNaN();
+
+	var float64bias = 1023;
+
+	var elevenOnes = '11111111111';
+	var elevenZeroes = '00000000000';
+	var fiftyOneZeroes = elevenZeroes + elevenZeroes + elevenZeroes + elevenZeroes + '0000000';
+
+	// IEEE 754-1985
+	valueToFloat64Bytes = function valueToFloat64Bytes(value, isLittleEndian) {
+		var signBit = value < 0 || isNegativeZero(value) ? '1' : '0';
+		var exponentBits;
+		var significandBits;
+
+		if (isNaN(value)) {
+			exponentBits = elevenOnes;
+			significandBits = '1' + fiftyOneZeroes;
+		} else if (!isFinite(value)) {
+			exponentBits = elevenOnes;
+			significandBits = '0' + fiftyOneZeroes;
+		} else if (value === 0) {
+			exponentBits = elevenZeroes;
+			significandBits = '0' + fiftyOneZeroes;
+		} else {
+			value = $abs(value); // eslint-disable-line no-param-reassign
+
+			// Isolate the integer part (digits before the decimal):
+			var integerPart = $floor(value);
+
+			var intBinString = intToBinString(integerPart); // bit string for integer part
+			var fracBinString = fractionToBitString(value - integerPart); // bit string for fractional part
+
+			var numberOfBits;
+			// find exponent needed to normalize integer+fractional parts
+			if (intBinString) {
+				exponentBits = intBinString.length - 1; // move the decimal to the left
+			} else {
+				var first1 = $strIndexOf(fracBinString, '1');
+				if (first1 > -1) {
+					numberOfBits = first1 + 1;
+				}
+				exponentBits = -numberOfBits; // move the decimal to the right
+			}
+
+			significandBits = intBinString + fracBinString;
+			if (exponentBits < 0) {
+				// subnormals
+				if (exponentBits <= -float64bias) {
+					numberOfBits = float64bias - 1; // limit number of removed bits
+				}
+				significandBits = $strSlice(significandBits, numberOfBits); // remove all leading 0s and the first 1 for normal values; for subnormals, remove up to `float64bias - 1` leading bits
+			} else {
+				significandBits = $strSlice(significandBits, 1); // remove the leading '1' (implicit/hidden bit)
+			}
+			exponentBits = $strSlice(elevenZeroes + intToBinString(exponentBits + float64bias), -11); // Convert the exponent to a bit string
+
+			significandBits = $strSlice(significandBits + fiftyOneZeroes + '0', 0, 52); // fill in any trailing zeros and ensure we have only 52 fraction bits
+		}
+
+		var bits = signBit + exponentBits + significandBits;
+		var rawBytes = [];
+		for (var i = 0; i < 8; i++) {
+			var targetIndex = isLittleEndian ? 8 - i - 1 : i;
+			rawBytes[targetIndex] = $parseInt($strSlice(bits, i * 8, (i + 1) * 8), 2);
+		}
+
+		return rawBytes;
+	};
+	return valueToFloat64Bytes;
+}
+
+var integerToNBytes;
+var hasRequiredIntegerToNBytes;
+
+function requireIntegerToNBytes () {
+	if (hasRequiredIntegerToNBytes) return integerToNBytes;
+	hasRequiredIntegerToNBytes = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $Number = GetIntrinsic('%Number%');
+	var $BigInt = GetIntrinsic('%BigInt%', true);
+
+	integerToNBytes = function integerToNBytes(intValue, n, isLittleEndian) {
+		var Z = typeof intValue === 'bigint' ? $BigInt : $Number;
+		/*
+		if (intValue >= 0) { // step 3.d
+			// Let rawBytes be a List containing the n-byte binary encoding of intValue. If isLittleEndian is false, the bytes are ordered in big endian order. Otherwise, the bytes are ordered in little endian order.
+		} else { // step 3.e
+			// Let rawBytes be a List containing the n-byte binary 2's complement encoding of intValue. If isLittleEndian is false, the bytes are ordered in big endian order. Otherwise, the bytes are ordered in little endian order.
+		}
+	    */
+		if (intValue < 0) {
+			intValue >>>= 0; // eslint-disable-line no-param-reassign
+		}
+
+		var rawBytes = [];
+		for (var i = 0; i < n; i++) {
+			rawBytes[isLittleEndian ? i : n - 1 - i] = $Number(intValue & Z(0xFF));
+			intValue >>= Z(8); // eslint-disable-line no-param-reassign
+		}
+
+		return rawBytes; // step 4
+	};
+	return integerToNBytes;
+}
+
+var NumericToRawBytes;
+var hasRequiredNumericToRawBytes;
+
+function requireNumericToRawBytes () {
+	if (hasRequiredNumericToRawBytes) return NumericToRawBytes;
+	hasRequiredNumericToRawBytes = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var hasOwnProperty = requireHasOwnProperty();
+	var ToBigInt64 = requireToBigInt64();
+	var ToBigUint64 = requireToBigUint64();
+	var ToInt16 = requireToInt16();
+	var ToInt32 = requireToInt32();
+	var ToInt8 = requireToInt8();
+	var ToUint16 = requireToUint16();
+	var ToUint32 = requireToUint32();
+	var ToUint8 = requireToUint8();
+	var ToUint8Clamp = requireToUint8Clamp();
+
+	var valueToFloat16Bytes = requireValueToFloat16Bytes();
+	var valueToFloat32Bytes = requireValueToFloat32Bytes();
+	var valueToFloat64Bytes = requireValueToFloat64Bytes();
+	var integerToNBytes = requireIntegerToNBytes();
+
+	var tableTAO = requireTypedArrayObjects();
+
+	// https://262.ecma-international.org/15.0/#table-the-typedarray-constructors
+	var TypeToAO = {
+		__proto__: null,
+		$INT8: ToInt8,
+		$UINT8: ToUint8,
+		$UINT8C: ToUint8Clamp,
+		$INT16: ToInt16,
+		$UINT16: ToUint16,
+		$INT32: ToInt32,
+		$UINT32: ToUint32,
+		$BIGINT64: ToBigInt64,
+		$BIGUINT64: ToBigUint64
+	};
+
+	// https://262.ecma-international.org/16.0/#sec-numerictorawbytes
+
+	NumericToRawBytes = function NumericToRawBytes(type, value, isLittleEndian) {
+		if (typeof type !== 'string' || !hasOwnProperty(tableTAO.size, '$' + type)) {
+			throw new $TypeError('Assertion failed: `type` must be a TypedArray element type');
+		}
+		if (typeof value !== 'number' && typeof value !== 'bigint') {
+			throw new $TypeError('Assertion failed: `value` must be a Number or a BigInt');
+		}
+		if (typeof isLittleEndian !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isLittleEndian` must be a Boolean');
+		}
+
+		if (type === 'FLOAT16') { // step 1
+			return valueToFloat16Bytes(value, isLittleEndian);
+		} else if (type === 'FLOAT32') { // step 2
+			return valueToFloat32Bytes(value, isLittleEndian);
+		} else if (type === 'FLOAT64') { // step 3
+			return valueToFloat64Bytes(value, isLittleEndian);
+		} // step 4
+
+		var n = tableTAO.size['$' + type]; // step 4.a
+
+		var convOp = TypeToAO['$' + type]; // step 4.b
+
+		var intValue = convOp(value); // step 4.c
+
+		return integerToNBytes(intValue, n, isLittleEndian); // step 4.d, 4.e, 5
+	};
+	return NumericToRawBytes;
+}
+
+var forEach;
+var hasRequiredForEach;
+
+function requireForEach () {
+	if (hasRequiredForEach) return forEach;
+	hasRequiredForEach = 1;
+
+	forEach = function forEach(array, callback) {
+		for (var i = 0; i < array.length; i += 1) {
+			callback(array[i], i, array); // eslint-disable-line callback-return
+		}
+	};
+	return forEach;
+}
+
+var SetValueInBuffer;
+var hasRequiredSetValueInBuffer;
+
+function requireSetValueInBuffer () {
+	if (hasRequiredSetValueInBuffer) return SetValueInBuffer;
+	hasRequiredSetValueInBuffer = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isInteger = /*@__PURE__*/ requireIsInteger$1();
+	var $Uint8Array = GetIntrinsic('%Uint8Array%', true);
+
+	var IsBigIntElementType = requireIsBigIntElementType();
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+	var NumericToRawBytes = requireNumericToRawBytes();
+
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+	var isSharedArrayBuffer = /*@__PURE__*/ requireIsSharedArrayBuffer();
+	var hasOwn = /*@__PURE__*/ requireHasown();
+
+	var tableTAO = requireTypedArrayObjects();
+
+	var defaultEndianness = requireDefaultEndianness();
+	var forEach = requireForEach();
+
+	// https://262.ecma-international.org/15.0/#sec-setvalueinbuffer
+
+	/* eslint max-params: 0 */
+
+	SetValueInBuffer = function SetValueInBuffer(arrayBuffer, byteIndex, type, value, isTypedArray, order) {
+		var isSAB = isSharedArrayBuffer(arrayBuffer);
+		if (!isArrayBuffer(arrayBuffer) && !isSAB) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must be an ArrayBuffer or a SharedArrayBuffer');
+		}
+
+		if (!isInteger(byteIndex) || byteIndex < 0) {
+			throw new $TypeError('Assertion failed: `byteIndex` must be a non-negative integer');
+		}
+
+		if (typeof type !== 'string' || !hasOwn(tableTAO.size, '$' + type)) {
+			throw new $TypeError('Assertion failed: `type` must be one of ' + tableTAO.choices);
+		}
+
+		if (typeof value !== 'number' && typeof value !== 'bigint') {
+			throw new $TypeError('Assertion failed: `value` must be a Number or a BigInt');
+		}
+
+		if (typeof isTypedArray !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isTypedArray` must be a boolean');
+		}
+		if (order !== 'SEQ-CST' && order !== 'UNORDERED' && order !== 'INIT') {
+			throw new $TypeError('Assertion failed: `order` must be `"SEQ-CST"`, `"UNORDERED"`, or `"INIT"`');
+		}
+
+		if (arguments.length > 6 && typeof arguments[6] !== 'boolean') {
+			throw new $TypeError('Assertion failed: `isLittleEndian` must be a boolean, if present');
+		}
+
+		if (IsDetachedBuffer(arrayBuffer)) {
+			throw new $TypeError('Assertion failed: ArrayBuffer is detached'); // step 1
+		}
+
+		// 2. Assert: There are sufficient bytes in arrayBuffer starting at byteIndex to represent a value of type.
+
+		if (IsBigIntElementType(type) ? typeof value !== 'bigint' : typeof value !== 'number') { // step 3
+			throw new $TypeError('Assertion failed: `value` must be a BigInt if type is ~BIGINT64~ or ~BIGUINT64~, otherwise a Number');
+		}
+
+		// 4. Let block be arrayBuffer’s [[ArrayBufferData]] internal slot.
+
+		var elementSize = tableTAO.size['$' + type]; // step 5
+
+		// 6. If isLittleEndian is not present, set isLittleEndian to either true or false. The choice is implementation dependent and should be the alternative that is most efficient for the implementation. An implementation must use the same value each time this step is executed and the same value must be used for the corresponding step in the GetValueFromBuffer abstract operation.
+		var isLittleEndian = arguments.length > 6 ? arguments[6] : defaultEndianness === 'little'; // step 6
+
+		var rawBytes = NumericToRawBytes(type, value, isLittleEndian); // step 7
+
+		if (isSAB) { // step 8
+			/*
+				Let execution be the [[CandidateExecution]] field of the surrounding agent's Agent Record.
+				Let eventList be the [[EventList]] field of the element in execution.[[EventsRecords]] whose [[AgentSignifier]] is AgentSignifier().
+				If isTypedArray is true and IsNoTearConfiguration(type, order) is true, let noTear be true; otherwise let noTear be false.
+				Append WriteSharedMemory { [[Order]]: order, [[NoTear]]: noTear, [[Block]]: block, [[ByteIndex]]: byteIndex, [[ElementSize]]: elementSize, [[Payload]]: rawBytes } to eventList.
+			*/
+			throw new $SyntaxError('SharedArrayBuffer is not supported by this implementation');
+		} else {
+			// 9. Store the individual bytes of rawBytes into block, in order, starting at block[byteIndex].
+			var arr = new $Uint8Array(arrayBuffer, byteIndex, elementSize);
+			forEach(rawBytes, function (rawByte, i) {
+				arr[i] = rawByte;
+			});
+		}
+
+		// 10. Return NormalCompletion(undefined).
+	};
+	return SetValueInBuffer;
+}
+
+var ToIntegerOrInfinity;
+var hasRequiredToIntegerOrInfinity;
+
+function requireToIntegerOrInfinity () {
+	if (hasRequiredToIntegerOrInfinity) return ToIntegerOrInfinity;
+	hasRequiredToIntegerOrInfinity = 1;
+
+	var ToNumber = requireToNumber();
+	var truncate = requireTruncate();
+
+	var $isNaN = /*@__PURE__*/ require_isNaN$1();
+	var $isFinite = /*@__PURE__*/ require_isFinite();
+
+	// https://262.ecma-international.org/14.0/#sec-tointegerorinfinity
+
+	ToIntegerOrInfinity = function ToIntegerOrInfinity(value) {
+		var number = ToNumber(value);
+		if ($isNaN(number) || number === 0) { return 0; }
+		if (!$isFinite(number)) { return number; }
+		return truncate(number);
+	};
+	return ToIntegerOrInfinity;
+}
+
+var TypedArrayElementSize;
+var hasRequiredTypedArrayElementSize;
+
+function requireTypedArrayElementSize () {
+	if (hasRequiredTypedArrayElementSize) return TypedArrayElementSize;
+	hasRequiredTypedArrayElementSize = 1;
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isInteger = /*@__PURE__*/ requireIsInteger$1();
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+
+	// https://262.ecma-international.org/13.0/#sec-typedarrayelementsize
+
+	var tableTAO = requireTypedArrayObjects();
+
+	TypedArrayElementSize = function TypedArrayElementSize(O) {
+		var type = whichTypedArray(O);
+		if (!type) {
+			throw new $TypeError('Assertion failed: `O` must be a TypedArray');
+		}
+		var size = tableTAO.size['$' + tableTAO.name['$' + type]];
+		if (!isInteger(size) || size < 0) {
+			throw new $SyntaxError('Assertion failed: Unknown TypedArray type `' + type + '`');
+		}
+
+		return size;
+	};
+	return TypedArrayElementSize;
+}
+
+var TypedArrayElementType;
+var hasRequiredTypedArrayElementType;
+
+function requireTypedArrayElementType () {
+	if (hasRequiredTypedArrayElementType) return TypedArrayElementType;
+	hasRequiredTypedArrayElementType = 1;
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+
+	// https://262.ecma-international.org/13.0/#sec-typedarrayelementtype
+
+	var tableTAO = requireTypedArrayObjects();
+
+	TypedArrayElementType = function TypedArrayElementType(O) {
+		var type = whichTypedArray(O);
+		if (!type) {
+			throw new $TypeError('Assertion failed: `O` must be a TypedArray');
+		}
+		var result = tableTAO.name['$' + type];
+		if (typeof result !== 'string') {
+			throw new $SyntaxError('Assertion failed: Unknown TypedArray type `' + type + '`');
+		}
+
+		return result;
+	};
+	return TypedArrayElementType;
+}
+
+var IsConstructor = {exports: {}};
+
+var GetIntrinsic;
+var hasRequiredGetIntrinsic;
+
+function requireGetIntrinsic () {
+	if (hasRequiredGetIntrinsic) return GetIntrinsic;
+	hasRequiredGetIntrinsic = 1;
+
+	// TODO: remove, semver-major
+
+	GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	return GetIntrinsic;
+}
+
+var propertyDescriptor;
+var hasRequiredPropertyDescriptor;
+
+function requirePropertyDescriptor () {
+	if (hasRequiredPropertyDescriptor) return propertyDescriptor;
+	hasRequiredPropertyDescriptor = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var hasOwn = /*@__PURE__*/ requireHasown();
+
+	var allowed = {
+		__proto__: null,
+		'[[Configurable]]': true,
+		'[[Enumerable]]': true,
+		'[[Get]]': true,
+		'[[Set]]': true,
+		'[[Value]]': true,
+		'[[Writable]]': true
+	};
+
+	// https://262.ecma-international.org/6.0/#sec-property-descriptor-specification-type
+
+	propertyDescriptor = function isPropertyDescriptor(Desc) {
+		if (!Desc || typeof Desc !== 'object') {
+			return false;
+		}
+
+		for (var key in Desc) { // eslint-disable-line
+			if (hasOwn(Desc, key) && !allowed[key]) {
+				return false;
+			}
+		}
+
+		var isData = hasOwn(Desc, '[[Value]]') || hasOwn(Desc, '[[Writable]]');
+		var IsAccessor = hasOwn(Desc, '[[Get]]') || hasOwn(Desc, '[[Set]]');
+		if (isData && IsAccessor) {
+			throw new $TypeError('Property Descriptors may not be both accessor and data descriptors');
+		}
+		return true;
+	};
+	return propertyDescriptor;
+}
+
+var DefineOwnProperty;
+var hasRequiredDefineOwnProperty;
+
+function requireDefineOwnProperty () {
+	if (hasRequiredDefineOwnProperty) return DefineOwnProperty;
+	hasRequiredDefineOwnProperty = 1;
+
+	var hasPropertyDescriptors = /*@__PURE__*/ requireHasPropertyDescriptors();
+
+	var $defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+	var hasArrayLengthDefineBug = hasPropertyDescriptors.hasArrayLengthDefineBug();
+
+	// eslint-disable-next-line global-require
+	var isArray = hasArrayLengthDefineBug && requireIsArray$1();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $isEnumerable = callBound('Object.prototype.propertyIsEnumerable');
+
+	// eslint-disable-next-line max-params
+	DefineOwnProperty = function DefineOwnProperty(IsDataDescriptor, SameValue, FromPropertyDescriptor, O, P, desc) {
+		if (!$defineProperty) {
+			if (!IsDataDescriptor(desc)) {
+				// ES3 does not support getters/setters
+				return false;
+			}
+			if (!desc['[[Configurable]]'] || !desc['[[Writable]]']) {
+				return false;
+			}
+
+			// fallback for ES3
+			if (P in O && $isEnumerable(O, P) !== !!desc['[[Enumerable]]']) {
+				// a non-enumerable existing property
+				return false;
+			}
+
+			// property does not exist at all, or exists but is enumerable
+			var V = desc['[[Value]]'];
+			// eslint-disable-next-line no-param-reassign
+			O[P] = V; // will use [[Define]]
+			return SameValue(O[P], V);
+		}
+		if (
+			hasArrayLengthDefineBug
+			&& P === 'length'
+			&& '[[Value]]' in desc
+			&& isArray(O)
+			&& O.length !== desc['[[Value]]']
+		) {
+			// eslint-disable-next-line no-param-reassign
+			O.length = desc['[[Value]]'];
+			return O.length === desc['[[Value]]'];
+		}
+
+		$defineProperty(O, P, FromPropertyDescriptor(desc));
+		return true;
+	};
+	return DefineOwnProperty;
+}
+
+var fromPropertyDescriptor;
+var hasRequiredFromPropertyDescriptor$1;
+
+function requireFromPropertyDescriptor$1 () {
+	if (hasRequiredFromPropertyDescriptor$1) return fromPropertyDescriptor;
+	hasRequiredFromPropertyDescriptor$1 = 1;
+
+	fromPropertyDescriptor = function fromPropertyDescriptor(Desc) {
+		if (typeof Desc === 'undefined') {
+			return Desc;
+		}
+		var obj = {};
+		if ('[[Value]]' in Desc) {
+			obj.value = Desc['[[Value]]'];
+		}
+		if ('[[Writable]]' in Desc) {
+			obj.writable = !!Desc['[[Writable]]'];
+		}
+		if ('[[Get]]' in Desc) {
+			obj.get = Desc['[[Get]]'];
+		}
+		if ('[[Set]]' in Desc) {
+			obj.set = Desc['[[Set]]'];
+		}
+		if ('[[Enumerable]]' in Desc) {
+			obj.enumerable = !!Desc['[[Enumerable]]'];
+		}
+		if ('[[Configurable]]' in Desc) {
+			obj.configurable = !!Desc['[[Configurable]]'];
+		}
+		return obj;
+	};
+	return fromPropertyDescriptor;
+}
+
+var FromPropertyDescriptor;
+var hasRequiredFromPropertyDescriptor;
+
+function requireFromPropertyDescriptor () {
+	if (hasRequiredFromPropertyDescriptor) return FromPropertyDescriptor;
+	hasRequiredFromPropertyDescriptor = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var isPropertyDescriptor = requirePropertyDescriptor();
+	var fromPropertyDescriptor = requireFromPropertyDescriptor$1();
+
+	// https://262.ecma-international.org/6.0/#sec-frompropertydescriptor
+
+	FromPropertyDescriptor = function FromPropertyDescriptor(Desc) {
+		if (typeof Desc !== 'undefined' && !isPropertyDescriptor(Desc)) {
+			throw new $TypeError('Assertion failed: `Desc` must be a Property Descriptor');
+		}
+
+		return fromPropertyDescriptor(Desc);
+	};
+	return FromPropertyDescriptor;
+}
+
+var IsDataDescriptor;
+var hasRequiredIsDataDescriptor;
+
+function requireIsDataDescriptor () {
+	if (hasRequiredIsDataDescriptor) return IsDataDescriptor;
+	hasRequiredIsDataDescriptor = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var hasOwn = /*@__PURE__*/ requireHasown();
+
+	var isPropertyDescriptor = requirePropertyDescriptor();
+
+	// https://262.ecma-international.org/5.1/#sec-8.10.2
+
+	IsDataDescriptor = function IsDataDescriptor(Desc) {
+		if (typeof Desc === 'undefined') {
+			return false;
+		}
+
+		if (!isPropertyDescriptor(Desc)) {
+			throw new $TypeError('Assertion failed: `Desc` must be a Property Descriptor');
+		}
+
+		if (!hasOwn(Desc, '[[Value]]') && !hasOwn(Desc, '[[Writable]]')) {
+			return false;
+		}
+
+		return true;
+	};
+	return IsDataDescriptor;
+}
+
+var IsCallable$1;
+var hasRequiredIsCallable$1;
+
+function requireIsCallable$1 () {
+	if (hasRequiredIsCallable$1) return IsCallable$1;
+	hasRequiredIsCallable$1 = 1;
+
+	// http://262.ecma-international.org/5.1/#sec-9.11
+
+	IsCallable$1 = requireIsCallable$2();
+	return IsCallable$1;
+}
+
+var ToBoolean;
+var hasRequiredToBoolean;
+
+function requireToBoolean () {
+	if (hasRequiredToBoolean) return ToBoolean;
+	hasRequiredToBoolean = 1;
+
+	// http://262.ecma-international.org/5.1/#sec-9.2
+
+	ToBoolean = function ToBoolean(value) { return !!value; };
+	return ToBoolean;
+}
+
+var ToPropertyDescriptor;
+var hasRequiredToPropertyDescriptor;
+
+function requireToPropertyDescriptor () {
+	if (hasRequiredToPropertyDescriptor) return ToPropertyDescriptor;
+	hasRequiredToPropertyDescriptor = 1;
+
+	var hasOwn = /*@__PURE__*/ requireHasown();
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var IsCallable = requireIsCallable$1();
+	var ToBoolean = requireToBoolean();
+
+	// https://262.ecma-international.org/5.1/#sec-8.10.5
+
+	ToPropertyDescriptor = function ToPropertyDescriptor(Obj) {
+		if (!isObject(Obj)) {
+			throw new $TypeError('ToPropertyDescriptor requires an object');
+		}
+
+		var desc = {};
+		if (hasOwn(Obj, 'enumerable')) {
+			desc['[[Enumerable]]'] = ToBoolean(Obj.enumerable);
+		}
+		if (hasOwn(Obj, 'configurable')) {
+			desc['[[Configurable]]'] = ToBoolean(Obj.configurable);
+		}
+		if (hasOwn(Obj, 'value')) {
+			desc['[[Value]]'] = Obj.value;
+		}
+		if (hasOwn(Obj, 'writable')) {
+			desc['[[Writable]]'] = ToBoolean(Obj.writable);
+		}
+		if (hasOwn(Obj, 'get')) {
+			var getter = Obj.get;
+			if (typeof getter !== 'undefined' && !IsCallable(getter)) {
+				throw new $TypeError('getter must be a function');
+			}
+			desc['[[Get]]'] = getter;
+		}
+		if (hasOwn(Obj, 'set')) {
+			var setter = Obj.set;
+			if (typeof setter !== 'undefined' && !IsCallable(setter)) {
+				throw new $TypeError('setter must be a function');
+			}
+			desc['[[Set]]'] = setter;
+		}
+
+		if ((hasOwn(desc, '[[Get]]') || hasOwn(desc, '[[Set]]')) && (hasOwn(desc, '[[Value]]') || hasOwn(desc, '[[Writable]]'))) {
+			throw new $TypeError('Invalid property descriptor. Cannot both specify accessors and a value or writable attribute');
+		}
+		return desc;
+	};
+	return ToPropertyDescriptor;
+}
+
+var DefinePropertyOrThrow;
+var hasRequiredDefinePropertyOrThrow;
+
+function requireDefinePropertyOrThrow () {
+	if (hasRequiredDefinePropertyOrThrow) return DefinePropertyOrThrow;
+	hasRequiredDefinePropertyOrThrow = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var isPropertyDescriptor = requirePropertyDescriptor();
+	var DefineOwnProperty = requireDefineOwnProperty();
+
+	var FromPropertyDescriptor = requireFromPropertyDescriptor();
+	var IsDataDescriptor = requireIsDataDescriptor();
+	var isPropertyKey = requireIsPropertyKey$1();
+	var SameValue = requireSameValue();
+	var ToPropertyDescriptor = requireToPropertyDescriptor();
+
+	// https://262.ecma-international.org/6.0/#sec-definepropertyorthrow
+
+	DefinePropertyOrThrow = function DefinePropertyOrThrow(O, P, desc) {
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: Type(O) is not Object');
+		}
+
+		if (!isPropertyKey(P)) {
+			throw new $TypeError('Assertion failed: P is not a Property Key');
+		}
+
+		var Desc = isPropertyDescriptor(desc) ? desc : ToPropertyDescriptor(desc);
+		if (!isPropertyDescriptor(Desc)) {
+			throw new $TypeError('Assertion failed: Desc is not a valid Property Descriptor');
+		}
+
+		return DefineOwnProperty(
+			IsDataDescriptor,
+			SameValue,
+			FromPropertyDescriptor,
+			O,
+			P,
+			Desc
+		);
+	};
+	return DefinePropertyOrThrow;
+}
+
+var hasRequiredIsConstructor;
+
+function requireIsConstructor () {
+	if (hasRequiredIsConstructor) return IsConstructor.exports;
+	hasRequiredIsConstructor = 1;
+
+	var GetIntrinsic = requireGetIntrinsic();
+
+	var $construct = GetIntrinsic('%Reflect.construct%', true);
+
+	var DefinePropertyOrThrow = requireDefinePropertyOrThrow();
+	try {
+		DefinePropertyOrThrow({}, '', { '[[Get]]': function () {} });
+	} catch (e) {
+		// Accessor properties aren't supported
+		DefinePropertyOrThrow = null;
+	}
+
+	// https://262.ecma-international.org/6.0/#sec-isconstructor
+
+	if (DefinePropertyOrThrow && $construct) {
+		var isConstructorMarker = {};
+		var badArrayLike = {};
+		DefinePropertyOrThrow(badArrayLike, 'length', {
+			'[[Get]]': function () {
+				throw isConstructorMarker;
+			},
+			'[[Enumerable]]': true
+		});
+
+		IsConstructor.exports = function IsConstructor(argument) {
+			try {
+				// `Reflect.construct` invokes `IsConstructor(target)` before `Get(args, 'length')`:
+				$construct(argument, badArrayLike);
+			} catch (err) {
+				return err === isConstructorMarker;
+			}
+		};
+	} else {
+		IsConstructor.exports = function IsConstructor(argument) {
+			// unfortunately there's no way to truly check this without try/catch `new argument` in old environments
+			return typeof argument === 'function' && !!argument.prototype;
+		};
+	}
+	return IsConstructor.exports;
+}
+
+var SpeciesConstructor;
+var hasRequiredSpeciesConstructor;
+
+function requireSpeciesConstructor () {
+	if (hasRequiredSpeciesConstructor) return SpeciesConstructor;
+	hasRequiredSpeciesConstructor = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var $species = GetIntrinsic('%Symbol.species%', true);
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var IsConstructor = requireIsConstructor();
+
+	// https://262.ecma-international.org/6.0/#sec-speciesconstructor
+
+	SpeciesConstructor = function SpeciesConstructor(O, defaultConstructor) {
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: Type(O) is not Object');
+		}
+		var C = O.constructor;
+		if (typeof C === 'undefined') {
+			return defaultConstructor;
+		}
+		if (!isObject(C)) {
+			throw new $TypeError('O.constructor is not an Object');
+		}
+		var S = $species ? C[$species] : void 0;
+		if (S == null) {
+			return defaultConstructor;
+		}
+		if (IsConstructor(S)) {
+			return S;
+		}
+		throw new $TypeError('no constructor found');
+	};
+	return SpeciesConstructor;
+}
+
+var IsFixedLengthArrayBuffer;
+var hasRequiredIsFixedLengthArrayBuffer;
+
+function requireIsFixedLengthArrayBuffer () {
+	if (hasRequiredIsFixedLengthArrayBuffer) return IsFixedLengthArrayBuffer;
+	hasRequiredIsFixedLengthArrayBuffer = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $arrayBufferResizable = callBound('%ArrayBuffer.prototype.resizable%', true);
+	var $sharedArrayGrowable = callBound('%SharedArrayBuffer.prototype.growable%', true);
+
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+	var isSharedArrayBuffer = /*@__PURE__*/ requireIsSharedArrayBuffer();
+
+	// https://262.ecma-international.org/15.0/#sec-isfixedlengtharraybuffer
+
+	IsFixedLengthArrayBuffer = function IsFixedLengthArrayBuffer(arrayBuffer) {
+		var isAB = isArrayBuffer(arrayBuffer);
+		var isSAB = isSharedArrayBuffer(arrayBuffer);
+		if (!isAB && !isSAB) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must be an ArrayBuffer or SharedArrayBuffer');
+		}
+
+		if (isAB && $arrayBufferResizable) {
+			return !$arrayBufferResizable(arrayBuffer); // step 1
+		}
+		if (isSAB && $sharedArrayGrowable) {
+			return !$sharedArrayGrowable(arrayBuffer); // step 1
+		}
+		return true; // step 2
+	};
+	return IsFixedLengthArrayBuffer;
+}
+
+var isInteger;
+var hasRequiredIsInteger;
+
+function requireIsInteger () {
+	if (hasRequiredIsInteger) return isInteger;
+	hasRequiredIsInteger = 1;
+
+	// TODO, semver-major: delete
+	isInteger = /*@__PURE__*/ requireIsInteger$1();
+	return isInteger;
+}
+
+var typedArrayWithBufferWitnessRecord;
+var hasRequiredTypedArrayWithBufferWitnessRecord;
+
+function requireTypedArrayWithBufferWitnessRecord () {
+	if (hasRequiredTypedArrayWithBufferWitnessRecord) return typedArrayWithBufferWitnessRecord;
+	hasRequiredTypedArrayWithBufferWitnessRecord = 1;
+
+	var hasOwn = /*@__PURE__*/ requireHasown();
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+
+	var isInteger = requireIsInteger();
+
+	typedArrayWithBufferWitnessRecord = function isTypedArrayWithBufferWitnessRecord(value) {
+		return !!value
+			&& typeof value === 'object'
+			&& hasOwn(value, '[[Object]]')
+			&& hasOwn(value, '[[CachedBufferByteLength]]')
+			&& (
+				(isInteger(value['[[CachedBufferByteLength]]']) && value['[[CachedBufferByteLength]]'] >= 0)
+				|| value['[[CachedBufferByteLength]]'] === 'DETACHED'
+			)
+			&& isTypedArray(value['[[Object]]']);
+	};
+	return typedArrayWithBufferWitnessRecord;
+}
+
+var IsCallable;
+var hasRequiredIsCallable;
+
+function requireIsCallable () {
+	if (hasRequiredIsCallable) return IsCallable;
+	hasRequiredIsCallable = 1;
+
+	// http://262.ecma-international.org/5.1/#sec-9.11
+
+	IsCallable = requireIsCallable$2();
+	return IsCallable;
+}
+
+var isObject;
+var hasRequiredIsObject;
+
+function requireIsObject () {
+	if (hasRequiredIsObject) return isObject;
+	hasRequiredIsObject = 1;
+
+	// TODO: remove, semver-major
+
+	isObject = /*@__PURE__*/ requireIsObject$1();
+	return isObject;
+}
+
+var isString;
+var hasRequiredIsString;
+
+function requireIsString () {
+	if (hasRequiredIsString) return isString;
+	hasRequiredIsString = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	/** @type {(receiver: ThisParameterType<typeof String.prototype.valueOf>, ...args: Parameters<typeof String.prototype.valueOf>) => ReturnType<typeof String.prototype.valueOf>} */
+	var $strValueOf = callBound('String.prototype.valueOf');
+
+	/** @type {import('.')} */
+	var tryStringObject = function tryStringObject(value) {
+		try {
+			$strValueOf(value);
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+	/** @type {(receiver: ThisParameterType<typeof Object.prototype.toString>, ...args: Parameters<typeof Object.prototype.toString>) => ReturnType<typeof Object.prototype.toString>} */
+	var $toString = callBound('Object.prototype.toString');
+	var strClass = '[object String]';
+	var hasToStringTag = requireShams()();
+
+	/** @type {import('.')} */
+	isString = function isString(value) {
+		if (typeof value === 'string') {
+			return true;
+		}
+		if (!value || typeof value !== 'object') {
+			return false;
+		}
+		return hasToStringTag ? tryStringObject(value) : $toString(value) === strClass;
+	};
+	return isString;
+}
+
+var isNumberObject;
+var hasRequiredIsNumberObject;
+
+function requireIsNumberObject () {
+	if (hasRequiredIsNumberObject) return isNumberObject;
+	hasRequiredIsNumberObject = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $numToStr = callBound('Number.prototype.toString');
+
+	/** @type {import('.')} */
+	var tryNumberObject = function tryNumberObject(value) {
+		try {
+			$numToStr(value);
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+	var $toString = callBound('Object.prototype.toString');
+	var numClass = '[object Number]';
+	var hasToStringTag = requireShams()();
+
+	/** @type {import('.')} */
+	isNumberObject = function isNumberObject(value) {
+		if (typeof value === 'number') {
+			return true;
+		}
+		if (!value || typeof value !== 'object') {
+			return false;
+		}
+		return hasToStringTag ? tryNumberObject(value) : $toString(value) === numClass;
+	};
+	return isNumberObject;
+}
+
+var isBooleanObject;
+var hasRequiredIsBooleanObject;
+
+function requireIsBooleanObject () {
+	if (hasRequiredIsBooleanObject) return isBooleanObject;
+	hasRequiredIsBooleanObject = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var $boolToStr = callBound('Boolean.prototype.toString');
+	var $toString = callBound('Object.prototype.toString');
+
+	/** @type {import('.')} */
+	var tryBooleanObject = function booleanBrandCheck(value) {
+		try {
+			$boolToStr(value);
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+	var boolClass = '[object Boolean]';
+	var hasToStringTag = requireShams()();
+
+	/** @type {import('.')} */
+	isBooleanObject = function isBoolean(value) {
+		if (typeof value === 'boolean') {
+			return true;
+		}
+		if (value === null || typeof value !== 'object') {
+			return false;
+		}
+		return hasToStringTag ? tryBooleanObject(value) : $toString(value) === boolClass;
+	};
+	return isBooleanObject;
+}
+
+var isBigint = {exports: {}};
+
+var hasBigints;
+var hasRequiredHasBigints;
+
+function requireHasBigints () {
+	if (hasRequiredHasBigints) return hasBigints;
+	hasRequiredHasBigints = 1;
+
+	var $BigInt = typeof BigInt !== 'undefined' && BigInt;
+
+	/** @type {import('.')} */
+	hasBigints = function hasNativeBigInts() {
+		return typeof $BigInt === 'function'
+			&& typeof BigInt === 'function'
+			&& typeof $BigInt(42) === 'bigint' // eslint-disable-line no-magic-numbers
+			&& typeof BigInt(42) === 'bigint'; // eslint-disable-line no-magic-numbers
+	};
+	return hasBigints;
+}
+
+var hasRequiredIsBigint;
+
+function requireIsBigint () {
+	if (hasRequiredIsBigint) return isBigint.exports;
+	hasRequiredIsBigint = 1;
+
+	var hasBigInts = requireHasBigints()();
+
+	if (hasBigInts) {
+		var bigIntValueOf = BigInt.prototype.valueOf;
+		/** @type {(value: object) => value is BigInt} */
+		var tryBigInt = function tryBigIntObject(value) {
+			try {
+				bigIntValueOf.call(value);
+				return true;
+			} catch (e) {
+			}
+			return false;
+		};
+
+		/** @type {import('.')} */
+		isBigint.exports = function isBigInt(value) {
+			if (
+				value === null
+				|| typeof value === 'undefined'
+				|| typeof value === 'boolean'
+				|| typeof value === 'string'
+				|| typeof value === 'number'
+				|| typeof value === 'symbol'
+				|| typeof value === 'function'
+			) {
+				return false;
+			}
+			if (typeof value === 'bigint') {
+				return true;
+			}
+
+			return tryBigInt(value);
+		};
+	} else {
+		/** @type {import('.')} */
+		isBigint.exports = function isBigInt(value) {
+			return false;
+		};
+	}
+	return isBigint.exports;
+}
+
+var whichBoxedPrimitive;
+var hasRequiredWhichBoxedPrimitive;
+
+function requireWhichBoxedPrimitive () {
+	if (hasRequiredWhichBoxedPrimitive) return whichBoxedPrimitive;
+	hasRequiredWhichBoxedPrimitive = 1;
+
+	var isString = requireIsString();
+	var isNumber = requireIsNumberObject();
+	var isBoolean = requireIsBooleanObject();
+	var isSymbol = requireIsSymbol();
+	var isBigInt = requireIsBigint();
+
+	/** @type {import('.')} */
+	// eslint-disable-next-line consistent-return
+	whichBoxedPrimitive = function whichBoxedPrimitive(value) {
+		// eslint-disable-next-line eqeqeq
+		if (value == null || (typeof value !== 'object' && typeof value !== 'function')) {
+			return null;
+		}
+		if (isString(value)) {
+			return 'String';
+		}
+		if (isNumber(value)) {
+			return 'Number';
+		}
+		if (isBoolean(value)) {
+			return 'Boolean';
+		}
+		if (isSymbol(value)) {
+			return 'Symbol';
+		}
+		if (isBigInt(value)) {
+			return 'BigInt';
+		}
+	};
+	return whichBoxedPrimitive;
+}
+
+var isMap;
+var hasRequiredIsMap;
+
+function requireIsMap () {
+	if (hasRequiredIsMap) return isMap;
+	hasRequiredIsMap = 1;
+
+	/** @const */
+	var $Map = typeof Map === 'function' && Map.prototype ? Map : null;
+	var $Set = typeof Set === 'function' && Set.prototype ? Set : null;
+
+	var exported;
+
+	if (!$Map) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isMap(x) {
+			// `Map` is not present in this environment.
+			return false;
+		};
+	}
+
+	var $mapHas = $Map ? Map.prototype.has : null;
+	var $setHas = $Set ? Set.prototype.has : null;
+	if (!exported && !$mapHas) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isMap(x) {
+			// `Map` does not have a `has` method
+			return false;
+		};
+	}
+
+	/** @type {import('.')} */
+	isMap = exported || function isMap(x) {
+		if (!x || typeof x !== 'object') {
+			return false;
+		}
+		try {
+			$mapHas.call(x);
+			if ($setHas) {
+				try {
+					$setHas.call(x);
+				} catch (e) {
+					return true;
+				}
+			}
+			// @ts-expect-error TS can't figure out that $Map is always truthy here
+			return x instanceof $Map; // core-js workaround, pre-v2.5.0
+		} catch (e) {}
+		return false;
+	};
+	return isMap;
+}
+
+var isSet;
+var hasRequiredIsSet;
+
+function requireIsSet () {
+	if (hasRequiredIsSet) return isSet;
+	hasRequiredIsSet = 1;
+
+	var $Map = typeof Map === 'function' && Map.prototype ? Map : null;
+	var $Set = typeof Set === 'function' && Set.prototype ? Set : null;
+
+	var exported;
+
+	if (!$Set) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isSet(x) {
+			// `Set` is not present in this environment.
+			return false;
+		};
+	}
+
+	var $mapHas = $Map ? Map.prototype.has : null;
+	var $setHas = $Set ? Set.prototype.has : null;
+	if (!exported && !$setHas) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isSet(x) {
+			// `Set` does not have a `has` method
+			return false;
+		};
+	}
+
+	/** @type {import('.')} */
+	isSet = exported || function isSet(x) {
+		if (!x || typeof x !== 'object') {
+			return false;
+		}
+		try {
+			$setHas.call(x);
+			if ($mapHas) {
+				try {
+					$mapHas.call(x);
+				} catch (e) {
+					return true;
+				}
+			}
+			// @ts-expect-error TS can't figure out that $Set is always truthy here
+			return x instanceof $Set; // core-js workaround, pre-v2.5.0
+		} catch (e) {}
+		return false;
+	};
+	return isSet;
+}
+
+var isWeakmap;
+var hasRequiredIsWeakmap;
+
+function requireIsWeakmap () {
+	if (hasRequiredIsWeakmap) return isWeakmap;
+	hasRequiredIsWeakmap = 1;
+
+	var $WeakMap = typeof WeakMap === 'function' && WeakMap.prototype ? WeakMap : null;
+	var $WeakSet = typeof WeakSet === 'function' && WeakSet.prototype ? WeakSet : null;
+
+	var exported;
+
+	if (!$WeakMap) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isWeakMap(x) {
+			// `WeakMap` is not present in this environment.
+			return false;
+		};
+	}
+
+	var $mapHas = $WeakMap ? $WeakMap.prototype.has : null;
+	var $setHas = $WeakSet ? $WeakSet.prototype.has : null;
+	if (!exported && !$mapHas) {
+		/** @type {import('.')} */
+		// eslint-disable-next-line no-unused-vars
+		exported = function isWeakMap(x) {
+			// `WeakMap` does not have a `has` method
+			return false;
+		};
+	}
+
+	/** @type {import('.')} */
+	isWeakmap = exported || function isWeakMap(x) {
+		if (!x || typeof x !== 'object') {
+			return false;
+		}
+		try {
+			$mapHas.call(x, $mapHas);
+			if ($setHas) {
+				try {
+					$setHas.call(x, $setHas);
+				} catch (e) {
+					return true;
+				}
+			}
+			// @ts-expect-error TS can't figure out that $WeakMap is always truthy here
+			return x instanceof $WeakMap; // core-js workaround, pre-v3
+		} catch (e) {}
+		return false;
+	};
+	return isWeakmap;
+}
+
+var isWeakset = {exports: {}};
+
+var hasRequiredIsWeakset;
+
+function requireIsWeakset () {
+	if (hasRequiredIsWeakset) return isWeakset.exports;
+	hasRequiredIsWeakset = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var $WeakSet = GetIntrinsic('%WeakSet%', true);
+
+	/** @type {undefined | (<V>(thisArg: Set<V>, value: V) => boolean)} */
+	var $setHas = callBound('WeakSet.prototype.has', true);
+
+	if ($setHas) {
+		/** @type {undefined | (<K extends object, V>(thisArg: WeakMap<K, V>, key: K) => boolean)} */
+		var $mapHas = callBound('WeakMap.prototype.has', true);
+
+		/** @type {import('.')} */
+		isWeakset.exports = function isWeakSet(x) {
+			if (!x || typeof x !== 'object') {
+				return false;
+			}
+			try {
+				// @ts-expect-error TS can't figure out that $setHas is always truthy here
+				$setHas(x, $setHas);
+				if ($mapHas) {
+					try {
+						// @ts-expect-error this indeed might not be a weak collection
+						$mapHas(x, $mapHas);
+					} catch (e) {
+						return true;
+					}
+				}
+				// @ts-expect-error TS can't figure out that $WeakSet is always truthy here
+				return x instanceof $WeakSet; // core-js workaround, pre-v3
+			} catch (e) {}
+			return false;
+		};
+	} else {
+		/** @type {import('.')} */
+		// @ts-expect-error
+		isWeakset.exports = function isWeakSet(x) { // eslint-disable-line no-unused-vars
+			// `WeakSet` does not exist, or does not have a `has` method
+			return false;
+		};
+	}
+	return isWeakset.exports;
+}
+
+var whichCollection;
+var hasRequiredWhichCollection;
+
+function requireWhichCollection () {
+	if (hasRequiredWhichCollection) return whichCollection;
+	hasRequiredWhichCollection = 1;
+
+	var isMap = /*@__PURE__*/ requireIsMap();
+	var isSet = /*@__PURE__*/ requireIsSet();
+	var isWeakMap = requireIsWeakmap();
+	var isWeakSet = /*@__PURE__*/ requireIsWeakset();
+
+	/** @type {import('.')} */
+	whichCollection = function whichCollection(/** @type {unknown} */ value) {
+		if (value && typeof value === 'object') {
+			if (isMap(value)) {
+				return 'Map';
+			}
+			if (isSet(value)) {
+				return 'Set';
+			}
+			if (isWeakMap(value)) {
+				return 'WeakMap';
+			}
+			if (isWeakSet(value)) {
+				return 'WeakSet';
+			}
+		}
+		return false;
+	};
+	return whichCollection;
+}
+
+var isWeakref;
+var hasRequiredIsWeakref;
+
+function requireIsWeakref () {
+	if (hasRequiredIsWeakref) return isWeakref;
+	hasRequiredIsWeakref = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	// eslint-disable-next-line no-extra-parens
+	var $deref = /** @type {<T extends WeakKey>(thisArg: WeakRef<T>) => T | undefined} */ (callBound('WeakRef.prototype.deref', true));
+
+	/** @type {import('.')} */
+	isWeakref = typeof WeakRef === 'undefined'
+		? function isWeakRef(_value) { // eslint-disable-line no-unused-vars
+			return false;
+		}
+		: function isWeakRef(value) {
+			if (!value || typeof value !== 'object') {
+				return false;
+			}
+			try {
+				// @ts-expect-error
+				$deref(value);
+				return true;
+			} catch (e) {
+				return false;
+			}
+		};
+	return isWeakref;
+}
+
+var isFinalizationregistry;
+var hasRequiredIsFinalizationregistry;
+
+function requireIsFinalizationregistry () {
+	if (hasRequiredIsFinalizationregistry) return isFinalizationregistry;
+	hasRequiredIsFinalizationregistry = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	/** @type {undefined | ((value: ThisParameterType<typeof FinalizationRegistry.prototype.register>, ...args: Parameters<typeof FinalizationRegistry.prototype.register>) => ReturnType<typeof FinalizationRegistry.prototype.register>)} */
+	var $register = callBound('FinalizationRegistry.prototype.register', true);
+
+	/** @type {import('.')} */
+	isFinalizationregistry = $register
+		? function isFinalizationRegistry(value) {
+			if (!value || typeof value !== 'object') {
+				return false;
+			}
+			try {
+				// @ts-expect-error TS can't figure out that it's always truthy here
+				$register(value, {}, null);
+				return true;
+			} catch (e) {
+				return false;
+			}
+		}
+		// @ts-ignore unused var
+		: function isFinalizationRegistry(value) { // eslint-disable-line no-unused-vars
+			return false;
+		};
+	return isFinalizationregistry;
+}
+
+var function_prototype_name = {exports: {}};
+
+var functionsHaveNames_1;
+var hasRequiredFunctionsHaveNames;
+
+function requireFunctionsHaveNames () {
+	if (hasRequiredFunctionsHaveNames) return functionsHaveNames_1;
+	hasRequiredFunctionsHaveNames = 1;
+
+	var functionsHaveNames = function functionsHaveNames() {
+		return typeof function f() {}.name === 'string';
+	};
+
+	var gOPD = Object.getOwnPropertyDescriptor;
+	if (gOPD) {
+		try {
+			gOPD([], 'length');
+		} catch (e) {
+			// IE 8 has a broken gOPD
+			gOPD = null;
+		}
+	}
+
+	functionsHaveNames.functionsHaveConfigurableNames = function functionsHaveConfigurableNames() {
+		if (!functionsHaveNames() || !gOPD) {
+			return false;
+		}
+		var desc = gOPD(function () {}, 'name');
+		return !!desc && !!desc.configurable;
+	};
+
+	var $bind = Function.prototype.bind;
+
+	functionsHaveNames.boundFunctionsHaveNames = function boundFunctionsHaveNames() {
+		return functionsHaveNames() && typeof $bind === 'function' && function f() {}.bind().name !== '';
+	};
+
+	functionsHaveNames_1 = functionsHaveNames;
+	return functionsHaveNames_1;
+}
+
+var isDocument_all;
+var hasRequiredIsDocument_all;
+
+function requireIsDocument_all () {
+	if (hasRequiredIsDocument_all) return isDocument_all;
+	hasRequiredIsDocument_all = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+
+	var toStr = callBound('Object.prototype.toString');
+
+	var isIE68 = !(0 in [,]); // eslint-disable-line no-sparse-arrays, no-magic-numbers
+
+	var objectClass = '[object Object]';
+	var ddaClass = '[object HTMLAllCollection]';
+
+	/** @type {(() => false) | ((value: unknown) => value is HTMLAllCollection)} */
+	var isDDA = function isDocumentDotAll() {
+		return /** @type {const} */ (false);
+	};
+	if (typeof document === 'object') {
+		// Firefox 3 canonicalizes DDA to undefined when it's not accessed directly
+		var all = document.all;
+		if (toStr(all) === toStr(document.all)) {
+			isDDA = /** @type {import('.')} */ (function isDocumentDotAll(value) {
+				/* globals document: false */
+				// in IE 6-8, typeof document.all is "object" and it's truthy
+				if ((isIE68 || !value) && (typeof value === 'undefined' || typeof value === 'object')) {
+					try {
+						// @ts-expect-error nullish will throw
+						var str = toStr(value);
+						// IE 6-8 uses `objectClass`
+						return (str === ddaClass || str === objectClass)
+							&& /** @type {Function} */ (value)('') == null; // eslint-disable-line eqeqeq
+					} catch (e) { /**/ }
+				}
+				return false;
+			});
+		}
+	}
+
+	isDocument_all = isDDA;
+	return isDocument_all;
+}
+
+var implementation$2;
+var hasRequiredImplementation$2;
+
+function requireImplementation$2 () {
+	if (hasRequiredImplementation$2) return implementation$2;
+	hasRequiredImplementation$2 = 1;
+
+	var IsCallable = requireIsCallable$2();
+	var hasOwn = /*@__PURE__*/ requireHasown();
+	var functionsHaveNames = requireFunctionsHaveNames()();
+	var $TypeError = /*@__PURE__*/ requireType();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var isDDA = requireIsDocument_all();
+
+	var $functionToString = callBound('Function.prototype.toString');
+	var $stringMatch = callBound('String.prototype.match');
+
+	var classRegex = /^class /;
+
+	/** @param {unknown} fn */
+	var isClass = function isClassConstructor(fn) {
+		if (IsCallable(fn)) {
+			return false;
+		}
+		if (typeof fn !== 'function') {
+			return false;
+		}
+		try {
+			var match = $stringMatch($functionToString(fn), classRegex);
+			return !!match;
+		} catch (e) {}
+		return false;
+	};
+
+	var regex = /\s*function\s+([^(\s]*)\s*/;
+
+	var functionProto = Function.prototype;
+
+	/** @type {import('./implementation')} */
+	implementation$2 = function getName() {
+		if (isDDA(this) || (!isClass(this) && !IsCallable(this))) {
+			throw new $TypeError('Function.prototype.name sham getter called on non-function');
+		}
+		if (functionsHaveNames && hasOwn(this, 'name')) {
+			return this.name;
+		}
+		if (this === functionProto) {
+			return '';
+		}
+		var str = $functionToString(this);
+		var match = $stringMatch(str, regex);
+		var name = match && match[1];
+
+		return /** @type {string} */ (name);
+	};
+	return implementation$2;
+}
+
+var polyfill$2;
+var hasRequiredPolyfill$2;
+
+function requirePolyfill$2 () {
+	if (hasRequiredPolyfill$2) return polyfill$2;
+	hasRequiredPolyfill$2 = 1;
+
+	var implementation = requireImplementation$2();
+
+	/** @type {import('./polyfill')} */
+	polyfill$2 = function getPolyfill() {
+		return implementation;
+	};
+	return polyfill$2;
+}
+
+var shim$1;
+var hasRequiredShim$1;
+
+function requireShim$1 () {
+	if (hasRequiredShim$1) return shim$1;
+	hasRequiredShim$1 = 1;
+
+	var supportsDescriptors = /*@__PURE__*/ requireHasPropertyDescriptors()();
+	var functionsHaveNames = requireFunctionsHaveNames()();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var getPolyfill = requirePolyfill$2();
+	var defineProperty = /*@__PURE__*/ requireEsDefineProperty();
+
+	/** @type {import('./shim')} */
+	shim$1 = function shimName() {
+		var polyfill = getPolyfill();
+		if (functionsHaveNames) {
+			return polyfill;
+		}
+		if (!supportsDescriptors || !defineProperty) {
+			throw new $TypeError('Shimming Function.prototype.name support requires ES5 property descriptor support.');
+		}
+
+		var functionProto = Function.prototype;
+		defineProperty(functionProto, 'name', {
+			configurable: true,
+			enumerable: false,
+			get: function () {
+				var name = polyfill.call(this);
+				if (this !== functionProto) {
+					/** @type {Exclude<typeof defineProperty, false>} */ (defineProperty)(this, 'name', {
+						configurable: true,
+						enumerable: false,
+						value: name,
+						writable: false
+					});
+				}
+				return name;
+			}
+		});
+		return polyfill;
+	};
+	return shim$1;
+}
+
+var hasRequiredFunction_prototype_name;
+
+function requireFunction_prototype_name () {
+	if (hasRequiredFunction_prototype_name) return function_prototype_name.exports;
+	hasRequiredFunction_prototype_name = 1;
+
+	var callBind = requireCallBind();
+
+	var implementation = requireImplementation$2();
+	var getPolyfill = requirePolyfill$2();
+	var shim = requireShim$1();
+
+	var bound = callBind(implementation);
+
+	/** @type {import('.')} */
+	function_prototype_name.exports = bound;
+
+	function_prototype_name.exports.getPolyfill = getPolyfill;
+	function_prototype_name.exports.implementation = implementation;
+	function_prototype_name.exports.shim = shim;
+	return function_prototype_name.exports;
+}
+
+var generatorFunction;
+var hasRequiredGeneratorFunction;
+
+function requireGeneratorFunction () {
+	if (hasRequiredGeneratorFunction) return generatorFunction;
+	hasRequiredGeneratorFunction = 1;
+
+	// eslint-disable-next-line no-extra-parens, no-empty-function
+	const cached = /** @type {GeneratorFunctionConstructor} */ (function* () {}.constructor);
+
+	/** @type {import('.')} */
+	generatorFunction = () => cached;
+	return generatorFunction;
+}
+
+var isGeneratorFunction;
+var hasRequiredIsGeneratorFunction;
+
+function requireIsGeneratorFunction () {
+	if (hasRequiredIsGeneratorFunction) return isGeneratorFunction;
+	hasRequiredIsGeneratorFunction = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var safeRegexTest = /*@__PURE__*/ requireSafeRegexTest();
+	var isFnRegex = safeRegexTest(/^\s*(?:function)?\*/);
+	var hasToStringTag = requireShams()();
+	var getProto = requireGetProto();
+
+	var toStr = callBound('Object.prototype.toString');
+	var fnToStr = callBound('Function.prototype.toString');
+
+	var getGeneratorFunction = /*@__PURE__*/ requireGeneratorFunction();
+
+	/** @type {import('.')} */
+	isGeneratorFunction = function isGeneratorFunction(fn) {
+		if (typeof fn !== 'function') {
+			return false;
+		}
+		if (isFnRegex(fnToStr(fn))) {
+			return true;
+		}
+		if (!hasToStringTag) {
+			var str = toStr(fn);
+			return str === '[object GeneratorFunction]';
+		}
+		if (!getProto) {
+			return false;
+		}
+		var GeneratorFunction = getGeneratorFunction();
+		return GeneratorFunction && getProto(fn) === GeneratorFunction.prototype;
+	};
+	return isGeneratorFunction;
+}
+
+var asyncFunction;
+var hasRequiredAsyncFunction;
+
+function requireAsyncFunction () {
+	if (hasRequiredAsyncFunction) return asyncFunction;
+	hasRequiredAsyncFunction = 1;
+
+	// eslint-disable-next-line no-extra-parens, no-empty-function
+	const cached = /** @type {import('.').AsyncFunctionConstructor} */ (async function () {}.constructor);
+
+	/** @type {import('.')} */
+	asyncFunction = () => cached;
+	return asyncFunction;
+}
+
+var isAsyncFunction;
+var hasRequiredIsAsyncFunction;
+
+function requireIsAsyncFunction () {
+	if (hasRequiredIsAsyncFunction) return isAsyncFunction;
+	hasRequiredIsAsyncFunction = 1;
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var safeRegexTest = /*@__PURE__*/ requireSafeRegexTest();
+
+	var toStr = callBound('Object.prototype.toString');
+	var fnToStr = callBound('Function.prototype.toString');
+	var isFnRegex = safeRegexTest(/^\s*async(?:\s+function(?:\s+|\()|\s*\()/);
+
+	var hasToStringTag = requireShams()();
+	var getProto = requireGetProto();
+
+	var getAsyncFunc = requireAsyncFunction();
+
+	/** @type {import('.')} */
+	isAsyncFunction = function isAsyncFunction(fn) {
+		if (typeof fn !== 'function') {
+			return false;
+		}
+		if (isFnRegex(fnToStr(fn))) {
+			return true;
+		}
+		if (!hasToStringTag) {
+			var str = toStr(fn);
+			return str === '[object AsyncFunction]';
+		}
+		if (!getProto) {
+			return false;
+		}
+		var asyncFunc = getAsyncFunc();
+		return asyncFunc && asyncFunc.prototype === getProto(fn);
+	};
+	return isAsyncFunction;
+}
+
+var whichBuiltinType;
+var hasRequiredWhichBuiltinType;
+
+function requireWhichBuiltinType () {
+	if (hasRequiredWhichBuiltinType) return whichBuiltinType;
+	hasRequiredWhichBuiltinType = 1;
+
+	var whichBoxedPrimitive = requireWhichBoxedPrimitive();
+	var whichCollection = /*@__PURE__*/ requireWhichCollection();
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+	var isArray = requireIsarray();
+	var isDate = /*@__PURE__*/ requireIsDateObject();
+	var isRegex = requireIsRegex();
+	var isWeakRef = /*@__PURE__*/ requireIsWeakref();
+	var isFinalizationRegistry = requireIsFinalizationregistry();
+	var name = requireFunction_prototype_name();
+	var isGeneratorFunction = requireIsGeneratorFunction();
+	var isAsyncFunction = requireIsAsyncFunction();
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var hasToStringTag = requireShams()();
+	var toStringTag = hasToStringTag && Symbol.toStringTag;
+
+	var $Object = Object;
+
+	/** @type {undefined | ((value: ThisParameterType<typeof Promise.prototype.then>, ...args: Parameters<typeof Promise.prototype.then>) => ReturnType<typeof Promise.prototype.then>)} */
+	var promiseThen = callBound('Promise.prototype.then', true);
+	/** @type {<T = unknown>(value: unknown) => value is Promise<T>} */
+	var isPromise = function isPromise(value) {
+		if (!value || typeof value !== 'object' || !promiseThen) {
+			return false;
+		}
+		try {
+			promiseThen(value, null, function () {});
+			return true;
+		} catch (e) {}
+		return false;
+	};
+
+	/** @type {(builtinName: unknown) => boolean} */
+	var isKnownBuiltin = function isKnownBuiltin(builtinName) {
+		return !!builtinName
+			// primitives
+			&& builtinName !== 'BigInt'
+			&& builtinName !== 'Boolean'
+			&& builtinName !== 'Null'
+			&& builtinName !== 'Number'
+			&& builtinName !== 'String'
+			&& builtinName !== 'Symbol'
+			&& builtinName !== 'Undefined'
+			// namespaces
+			&& builtinName !== 'Math'
+			&& builtinName !== 'JSON'
+			&& builtinName !== 'Reflect'
+			&& builtinName !== 'Atomics'
+			// collections
+			&& builtinName !== 'Map'
+			&& builtinName !== 'Set'
+			&& builtinName !== 'WeakMap'
+			&& builtinName !== 'WeakSet'
+			// typed arrays
+			&& builtinName !== 'BigInt64Array'
+			&& builtinName !== 'BigUint64Array'
+			&& builtinName !== 'Float32Array'
+			&& builtinName !== 'Float64Array'
+			&& builtinName !== 'Int16Array'
+			&& builtinName !== 'Int32Array'
+			&& builtinName !== 'Int8Array'
+			&& builtinName !== 'Uint16Array'
+			&& builtinName !== 'Uint32Array'
+			&& builtinName !== 'Uint8Array'
+			&& builtinName !== 'Uint8ClampedArray'
+			// checked explicitly
+			&& builtinName !== 'Array'
+			&& builtinName !== 'Date'
+			&& builtinName !== 'FinalizationRegistry'
+			&& builtinName !== 'Promise'
+			&& builtinName !== 'RegExp'
+			&& builtinName !== 'WeakRef'
+			// functions
+			&& builtinName !== 'Function'
+			&& builtinName !== 'GeneratorFunction'
+			&& builtinName !== 'AsyncFunction';
+	};
+
+	/** @type {import('.')} */
+	whichBuiltinType = function whichBuiltinType(value) {
+		if (value == null) {
+			return value;
+		}
+		// covers: primitives, {,Weak}Map/Set, typed arrays
+		var which = whichBoxedPrimitive($Object(value)) || whichCollection(value) || whichTypedArray(value);
+		if (which) {
+			return which;
+		}
+		if (isArray(value)) {
+			return 'Array';
+		}
+		if (isDate(value)) {
+			return 'Date';
+		}
+		if (isRegex(value)) {
+			return 'RegExp';
+		}
+		if (isWeakRef(value)) {
+			return 'WeakRef';
+		}
+		if (isFinalizationRegistry(value)) {
+			return 'FinalizationRegistry';
+		}
+		if (typeof value === 'function') {
+			if (isGeneratorFunction(value)) {
+				return 'GeneratorFunction';
+			}
+			if (isAsyncFunction(value)) {
+				return 'AsyncFunction';
+			}
+			return 'Function';
+		}
+		if (isPromise(value)) {
+			return 'Promise';
+		}
+		// @ts-expect-error TS can't figure out that `value` is an `object` after the `which` check above
+		if (toStringTag && toStringTag in value) {
+			var tag = value[toStringTag];
+			if (isKnownBuiltin(tag)) {
+				return tag;
+			}
+		}
+		if (typeof value.constructor === 'function') {
+			// eslint-disable-next-line no-extra-parens
+			var constructorName = name(/** @type {Parameters<name>[0]} */ (value.constructor));
+			if (isKnownBuiltin(constructorName)) {
+				return constructorName;
+			}
+		}
+		return 'Object';
+	};
+	return whichBuiltinType;
+}
+
+var implementation$1;
+var hasRequiredImplementation$1;
+
+function requireImplementation$1 () {
+	if (hasRequiredImplementation$1) return implementation$1;
+	hasRequiredImplementation$1 = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+	var IsCallable = /*@__PURE__*/ requireIsCallable();
+	var isObject = /*@__PURE__*/ requireIsObject();
+	var whichBuiltinType = /*@__PURE__*/ requireWhichBuiltinType();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var gPO = requireGetProto();
+	var $Object = /*@__PURE__*/ requireEsObjectAtoms();
+
+	implementation$1 = function getPrototypeOf(O) {
+		if (!isObject(O)) {
+			throw new $TypeError('Reflect.getPrototypeOf called on non-object');
+		}
+
+		if (gPO) {
+			return gPO(O);
+		}
+
+		var type = whichBuiltinType(O);
+		if (type) {
+			var intrinsic = GetIntrinsic('%' + type + '.prototype%', true);
+			if (intrinsic) {
+				return intrinsic;
+			}
+		}
+		if (IsCallable(O.constructor)) {
+			return O.constructor.prototype;
+		}
+		if (O instanceof Object) {
+			return $Object.prototype;
+		}
+
+		/*
+		 * Correctly return null for Objects created with `Object.create(null)` (shammed or native) or `{ __proto__: null}`.  Also returns null for
+		 * cross-realm objects on browsers that lack `__proto__` support (like IE <11), but that's the best we can do.
+		 */
+		return null;
+	};
+	return implementation$1;
+}
+
+var polyfill$1;
+var hasRequiredPolyfill$1;
+
+function requirePolyfill$1 () {
+	if (hasRequiredPolyfill$1) return polyfill$1;
+	hasRequiredPolyfill$1 = 1;
+
+	var implementation = requireImplementation$1();
+
+	var getProto = requireGetProto();
+
+	polyfill$1 = function getPolyfill() {
+		if (typeof Reflect === 'object' && Reflect && Reflect.getPrototypeOf) {
+			return Reflect.getPrototypeOf;
+		}
+		return getProto
+			? function getPrototypeOf(O) { return getProto(O); }
+			: implementation;
+	};
+	return polyfill$1;
+}
+
+var typedArrayByteOffset;
+var hasRequiredTypedArrayByteOffset;
+
+function requireTypedArrayByteOffset () {
+	if (hasRequiredTypedArrayByteOffset) return typedArrayByteOffset;
+	hasRequiredTypedArrayByteOffset = 1;
+
+	var forEach = requireForEach$1();
+	var callBind = requireCallBind();
+	var gPO = requirePolyfill$1()();
+
+	var typedArrays = /*@__PURE__*/ requireAvailableTypedArrays()();
+
+	/** @import { TypedArrayName, ByteOffsetGetter, Implementation } from '.' */
+
+	/** @type {Record<TypedArrayName, ByteOffsetGetter>} */
+	var getters = {
+		// @ts-expect-error TS can't handle __proto__ or `satisfies` in jsdoc
+		__proto__: null
+	};
+
+	var gOPD = /*@__PURE__*/ requireGopd();
+	var oDP = Object.defineProperty;
+	if (gOPD) {
+		/** @type {ByteOffsetGetter} */
+		var getByteOffset = function (x) {
+			return x.byteOffset;
+		};
+		forEach(typedArrays, function (typedArray) {
+			// In Safari 7, Typed Array constructors are typeof object
+			if (typeof commonjsGlobal[typedArray] === 'function' || typeof commonjsGlobal[typedArray] === 'object') {
+				var Proto = commonjsGlobal[typedArray].prototype;
+				// @ts-expect-error TS can't guarantee the callback is invoked sync
+				var descriptor = gOPD(Proto, 'byteOffset');
+				if (!descriptor) {
+					var superProto = gPO(Proto);
+					// @ts-expect-error TS can't guarantee the callback is invoked sync
+					descriptor = gOPD(superProto, 'byteOffset');
+				}
+				// Opera 12.16 has a magic byteOffset data property on instances AND on Proto
+				if (descriptor && descriptor.get) {
+					getters[typedArray] = callBind(descriptor.get);
+				} else if (oDP) {
+					// this is likely an engine where instances have a magic byteOffset data property
+					var arr = new commonjsGlobal[typedArray](2);
+					// @ts-expect-error TS can't guarantee the callback is invoked sync
+					descriptor = gOPD(arr, 'byteOffset');
+					if (descriptor && descriptor.configurable) {
+						oDP(arr, 'length', { value: 3 });
+					}
+					if (arr.length === 2) {
+						getters[typedArray] = getByteOffset;
+					}
+				}
+			}
+		});
+	}
+
+	/** @type {ByteOffsetGetter} */
+	var tryTypedArrays = function tryAllTypedArrays(value) {
+		/** @type {number} */ var foundOffset;
+		forEach(getters, function (getter) {
+			if (typeof foundOffset !== 'number') {
+				try {
+					var offset = getter(value);
+					if (typeof offset === 'number') {
+						foundOffset = offset;
+					}
+				} catch (e) {}
+			}
+		});
+		// @ts-expect-error TS can't guarantee the callback is invoked sync
+		return foundOffset;
+	};
+
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+
+	/** @type {Implementation} */
+	typedArrayByteOffset = function typedArrayByteOffset(value) {
+		if (!isTypedArray(value)) {
+			return false;
+		}
+		return tryTypedArrays(value);
+	};
+	return typedArrayByteOffset;
+}
+
+var typedArrayLength;
+var hasRequiredTypedArrayLength$1;
+
+function requireTypedArrayLength$1 () {
+	if (hasRequiredTypedArrayLength$1) return typedArrayLength;
+	hasRequiredTypedArrayLength$1 = 1;
+
+	// / <reference types="node" />
+
+	var callBind = requireCallBind();
+	var forEach = requireForEach$1();
+	var gOPD = /*@__PURE__*/ requireGopd();
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+	var typedArrays = /*@__PURE__*/ requirePossibleTypedArrayNames();
+	var gPO = requirePolyfill$1()();
+
+	/** @typedef {(value: import('.').TypedArray) => number} TypedArrayLengthGetter */
+	/** @typedef {{ [k in `$${import('.').TypedArrayName}` | '__proto__']: k extends '__proto__' ? null : TypedArrayLengthGetter }} Cache */
+
+	/** @type {Cache} */
+	// @ts-expect-error TS `satisfies` doesn't work in jsdoc
+	var getters = { __proto__: null };
+	var oDP = Object.defineProperty;
+	if (gOPD) {
+		var getLength = /** @type {TypedArrayLengthGetter} */ function (x) {
+			return x.length;
+		};
+		forEach(typedArrays, /** @type {(typedArray: import('.').TypedArrayName) => void} */ function (typedArray) {
+			var TA = commonjsGlobal[typedArray];
+			// In Safari 7, Typed Array constructors are typeof object
+			if (typeof TA === 'function' || typeof TA === 'object') {
+				var Proto = TA.prototype;
+				// @ts-expect-error TS doesn't narrow types inside callbacks, which is weird
+				var descriptor = gOPD(Proto, 'length');
+				if (!descriptor) {
+					var superProto = gPO(Proto);
+					// @ts-expect-error TS doesn't narrow types inside callbacks, which is weird
+					descriptor = gOPD(superProto, 'length');
+				}
+				// Opera 12.16 has a magic length data property on instances AND on Proto
+				if (descriptor && descriptor.get) {
+					// eslint-disable-next-line no-extra-parens
+					getters[/** @type {`$${import('.').TypedArrayName}`} */ ('$' + typedArray)] = callBind(descriptor.get);
+				} else if (oDP) {
+					// this is likely an engine where instances have a magic length data property
+					var arr = new commonjsGlobal[typedArray](2);
+					// @ts-expect-error TS doesn't narrow types inside callbacks, which is weird
+					descriptor = gOPD(arr, 'length');
+					if (descriptor && descriptor.configurable) {
+						oDP(arr, 'length', { value: 3 });
+					}
+					if (arr.length === 2) {
+					// eslint-disable-next-line no-extra-parens
+						getters[/** @type {`$${import('.').TypedArrayName}`} */ ('$' + typedArray)] = getLength;
+					}
+				}
+			}
+		});
+	}
+
+	/** @type {TypedArrayLengthGetter} */
+	var tryTypedArrays = function tryAllTypedArrays(value) {
+		/** @type {number} */ var foundLength;
+		// @ts-expect-error not sure why this won't work
+		forEach(getters, /** @type {(getter: TypedArrayLengthGetter) => void} */ function (getter) {
+			if (typeof foundLength !== 'number') {
+				try {
+					var length = getter(value);
+					if (typeof length === 'number') {
+						foundLength = length;
+					}
+				} catch (e) {}
+			}
+		});
+		// @ts-expect-error TS can't guarantee the above callback is invoked sync
+		return foundLength;
+	};
+
+	/** @type {import('.')} */
+	typedArrayLength = function typedArrayLength(value) {
+		if (!isTypedArray(value)) {
+			return false;
+		}
+		return tryTypedArrays(value);
+	};
+	return typedArrayLength;
+}
+
+var IsTypedArrayOutOfBounds;
+var hasRequiredIsTypedArrayOutOfBounds;
+
+function requireIsTypedArrayOutOfBounds () {
+	if (hasRequiredIsTypedArrayOutOfBounds) return IsTypedArrayOutOfBounds;
+	hasRequiredIsTypedArrayOutOfBounds = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+	var IsFixedLengthArrayBuffer = requireIsFixedLengthArrayBuffer();
+	var TypedArrayElementSize = /*@__PURE__*/ requireTypedArrayElementSize();
+
+	var isTypedArrayWithBufferWitnessRecord = requireTypedArrayWithBufferWitnessRecord();
+
+	var typedArrayBuffer = /*@__PURE__*/ requireTypedArrayBuffer();
+	var typedArrayByteOffset = /*@__PURE__*/ requireTypedArrayByteOffset();
+	var typedArrayLength = /*@__PURE__*/ requireTypedArrayLength$1();
+
+	// https://262.ecma-international.org/15.0/#sec-istypedarrayoutofbounds
+
+	IsTypedArrayOutOfBounds = function IsTypedArrayOutOfBounds(taRecord) {
+		if (!isTypedArrayWithBufferWitnessRecord(taRecord)) {
+			throw new $TypeError('Assertion failed: `taRecord` must be a TypedArray With Buffer Witness Record');
+		}
+
+		var O = taRecord['[[Object]]']; // step 1
+
+		var bufferByteLength = taRecord['[[CachedBufferByteLength]]']; // step 2
+
+		if (IsDetachedBuffer(typedArrayBuffer(O)) && bufferByteLength !== 'DETACHED') {
+			throw new $TypeError('Assertion failed: typed array is detached only if the byte length is ~DETACHED~'); // step 3
+		}
+
+		if (bufferByteLength === 'DETACHED') {
+			return true; // step 4
+		}
+
+		var byteOffsetStart = typedArrayByteOffset(O); // step 5
+
+		var isFixed = IsFixedLengthArrayBuffer(typedArrayBuffer(O));
+
+		var byteOffsetEnd;
+		var length = isFixed ? typedArrayLength(O) : 'AUTO';
+		// TODO: probably use package for array length
+		// seems to apply when TA is backed by a resizable/growable AB
+		if (length === 'AUTO') { // step 6
+			byteOffsetEnd = bufferByteLength; // step 6.a
+		} else {
+			var elementSize = TypedArrayElementSize(O); // step 7.a
+
+			byteOffsetEnd = byteOffsetStart + (length * elementSize); // step 7.b
+		}
+
+		if (byteOffsetStart > bufferByteLength || byteOffsetEnd > bufferByteLength) {
+			return true; // step 8
+		}
+
+		// 9. NOTE: 0-length TypedArrays are not considered out-of-bounds.
+
+		return false; // step 10
+	};
+	return IsTypedArrayOutOfBounds;
+}
+
+var TypedArrayLength;
+var hasRequiredTypedArrayLength;
+
+function requireTypedArrayLength () {
+	if (hasRequiredTypedArrayLength) return TypedArrayLength;
+	hasRequiredTypedArrayLength = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var floor = requireFloor();
+	var IsFixedLengthArrayBuffer = requireIsFixedLengthArrayBuffer();
+	var IsTypedArrayOutOfBounds = requireIsTypedArrayOutOfBounds();
+	var TypedArrayElementSize = /*@__PURE__*/ requireTypedArrayElementSize();
+
+	var isTypedArrayWithBufferWitnessRecord = requireTypedArrayWithBufferWitnessRecord();
+
+	var typedArrayBuffer = /*@__PURE__*/ requireTypedArrayBuffer();
+	var typedArrayByteOffset = /*@__PURE__*/ requireTypedArrayByteOffset();
+	var typedArrayLength = /*@__PURE__*/ requireTypedArrayLength$1();
+
+	// https://www.ecma-international.org/ecma-262/15.0/#sec-typedarraylength
+
+	TypedArrayLength = function TypedArrayLength(taRecord) {
+		if (!isTypedArrayWithBufferWitnessRecord(taRecord)) {
+			throw new $TypeError('Assertion failed: `taRecord` must be a TypedArray With Buffer Witness Record');
+		}
+
+		if (IsTypedArrayOutOfBounds(taRecord)) {
+			throw new $TypeError('Assertion failed: `taRecord` is out of bounds'); // step 1
+		}
+
+		var O = taRecord['[[Object]]']; // step 2
+
+		var isFixed = IsFixedLengthArrayBuffer(typedArrayBuffer(O));
+
+		var length = isFixed ? typedArrayLength(O) : 'AUTO';
+		if (length !== 'AUTO') {
+			return length; // step 3
+		}
+
+		if (isFixed) {
+			throw new $TypeError('Assertion failed: array buffer is not fixed length'); // step 4
+		}
+
+		var byteOffset = typedArrayByteOffset(O); // step 5
+
+		var elementSize = TypedArrayElementSize(O); // step 6
+
+		var byteLength = taRecord['[[CachedBufferByteLength]]']; // step 7
+
+		if (byteLength === 'DETACHED') {
+			throw new $TypeError('Assertion failed: typed array is detached'); // step 8
+		}
+
+		return floor((byteLength - byteOffset) / elementSize); // step 9
+	};
+	return TypedArrayLength;
+}
+
+var ArrayBufferByteLength;
+var hasRequiredArrayBufferByteLength;
+
+function requireArrayBufferByteLength () {
+	if (hasRequiredArrayBufferByteLength) return ArrayBufferByteLength;
+	hasRequiredArrayBufferByteLength = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	// https://262.ecma-international.org/15.0/#sec-arraybufferbytelength
+
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+
+	var isArrayBuffer = /*@__PURE__*/ requireIsArrayBuffer();
+	var isSharedArrayBuffer = /*@__PURE__*/ requireIsSharedArrayBuffer();
+	var arrayBufferByteLength = /*@__PURE__*/ requireArrayBufferByteLength$1();
+
+	var callBound = /*@__PURE__*/ requireCallBound();
+	var $sabByteLength = callBound('SharedArrayBuffer.prototype.byteLength', true);
+
+	ArrayBufferByteLength = function ArrayBufferByteLength(arrayBuffer, order) {
+		var isSAB = isSharedArrayBuffer(arrayBuffer);
+		if (!isArrayBuffer(arrayBuffer) && !isSAB) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must be an ArrayBuffer or a SharedArrayBuffer');
+		}
+		if (order !== 'SEQ-CST' && order !== 'UNORDERED') {
+			throw new $TypeError('Assertion failed: `order` must be ~SEQ-CST~ or ~UNORDERED~');
+		}
+
+		if (IsDetachedBuffer(arrayBuffer)) {
+			throw new $TypeError('Assertion failed: `arrayBuffer` must not be detached'); // step 2
+		}
+
+		return isSAB ? $sabByteLength(arrayBuffer) : arrayBufferByteLength(arrayBuffer);
+	};
+	return ArrayBufferByteLength;
+}
+
+var MakeTypedArrayWithBufferWitnessRecord;
+var hasRequiredMakeTypedArrayWithBufferWitnessRecord;
+
+function requireMakeTypedArrayWithBufferWitnessRecord () {
+	if (hasRequiredMakeTypedArrayWithBufferWitnessRecord) return MakeTypedArrayWithBufferWitnessRecord;
+	hasRequiredMakeTypedArrayWithBufferWitnessRecord = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var ArrayBufferByteLength = requireArrayBufferByteLength();
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+	var typedArrayBuffer = /*@__PURE__*/ requireTypedArrayBuffer();
+
+	// https://262.ecma-international.org/15.0/#sec-maketypedarraywithbufferwitnessrecord
+
+	MakeTypedArrayWithBufferWitnessRecord = function MakeTypedArrayWithBufferWitnessRecord(obj, order) {
+		if (!isTypedArray(obj)) {
+			throw new $TypeError('Assertion failed: `obj` must be a Typed Array');
+		}
+		if (order !== 'SEQ-CST' && order !== 'UNORDERED') {
+			throw new $TypeError('Assertion failed: `order` must be ~SEQ-CST~ or ~UNORDERED~');
+		}
+
+		var buffer = typedArrayBuffer(obj); // step 1
+
+		var byteLength = IsDetachedBuffer(buffer) ? 'DETACHED' : ArrayBufferByteLength(buffer, order); // steps 2 - 3
+
+		return { '[[Object]]': obj, '[[CachedBufferByteLength]]': byteLength }; // step 4
+	};
+	return MakeTypedArrayWithBufferWitnessRecord;
+}
+
+var ValidateTypedArray;
+var hasRequiredValidateTypedArray;
+
+function requireValidateTypedArray () {
+	if (hasRequiredValidateTypedArray) return ValidateTypedArray;
+	hasRequiredValidateTypedArray = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+	var isObject = /*@__PURE__*/ requireIsObject$1();
+
+	var IsTypedArrayOutOfBounds = requireIsTypedArrayOutOfBounds();
+	var MakeTypedArrayWithBufferWitnessRecord = requireMakeTypedArrayWithBufferWitnessRecord();
+
+	var isTypedArray = /*@__PURE__*/ requireIsTypedArray();
+
+	// https://262.ecma-international.org/15.0/#sec-validatetypedarray
+
+	ValidateTypedArray = function ValidateTypedArray(O, order) {
+		if (order !== 'SEQ-CST' && order !== 'UNORDERED') {
+			throw new $TypeError('Assertion failed: `order` must be ~SEQ-CST~ or ~UNORDERED~');
+		}
+
+		if (!isObject(O)) {
+			throw new $TypeError('Assertion failed: `O` must be an Object'); // step 1
+		}
+		if (!isTypedArray(O)) {
+			throw new $TypeError('Assertion failed: `O` must be a Typed Array'); // steps 1 - 2
+		}
+
+		var taRecord = MakeTypedArrayWithBufferWitnessRecord(O, order); // step 3
+
+		if (IsTypedArrayOutOfBounds(taRecord)) {
+			throw new $TypeError('`O` must be in-bounds and backed by a non-detached buffer'); // step 4
+		}
+
+		return taRecord; // step 5
+	};
+	return ValidateTypedArray;
+}
+
+var TypedArrayCreateFromConstructor;
+var hasRequiredTypedArrayCreateFromConstructor;
+
+function requireTypedArrayCreateFromConstructor () {
+	if (hasRequiredTypedArrayCreateFromConstructor) return TypedArrayCreateFromConstructor;
+	hasRequiredTypedArrayCreateFromConstructor = 1;
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var IsArray = requireIsArray();
+	var IsConstructor = requireIsConstructor();
+	var IsTypedArrayOutOfBounds = requireIsTypedArrayOutOfBounds();
+	var TypedArrayLength = requireTypedArrayLength();
+	var ValidateTypedArray = /*@__PURE__*/ requireValidateTypedArray();
+
+	var availableTypedArrays = /*@__PURE__*/ requireAvailableTypedArrays()();
+
+	// https://262.ecma-international.org/15.0/#typedarraycreatefromconstructor
+
+	TypedArrayCreateFromConstructor = function TypedArrayCreateFromConstructor(constructor, argumentList) {
+		if (!IsConstructor(constructor)) {
+			throw new $TypeError('Assertion failed: `constructor` must be a constructor');
+		}
+		if (!IsArray(argumentList)) {
+			throw new $TypeError('Assertion failed: `argumentList` must be a List');
+		}
+		if (availableTypedArrays.length === 0) {
+			throw new $SyntaxError('Assertion failed: Typed Arrays are not supported in this environment');
+		}
+
+		// var newTypedArray = Construct(constructor, argumentList); // step 1
+		var newTypedArray;
+		if (argumentList.length === 0) {
+			newTypedArray = new constructor();
+		} else if (argumentList.length === 1) {
+			newTypedArray = new constructor(argumentList[0]);
+		} else if (argumentList.length === 2) {
+			newTypedArray = new constructor(argumentList[0], argumentList[1]);
+		} else {
+			newTypedArray = new constructor(argumentList[0], argumentList[1], argumentList[2]);
+		}
+
+		var taRecord = ValidateTypedArray(newTypedArray, 'SEQ-CST'); // step 2
+
+		if (argumentList.length === 1 && typeof argumentList[0] === 'number') { // step 3
+			if (IsTypedArrayOutOfBounds(taRecord)) {
+				throw new $TypeError('new Typed Array is out of bounds'); // step 3.a
+			}
+			var length = TypedArrayLength(taRecord); // step 3.b
+			if (length < argumentList[0]) {
+				throw new $TypeError('`argumentList[0]` must be <= `newTypedArray.length`'); // step 3.c
+			}
+		}
+
+		return newTypedArray; // step 4
+	};
+	return TypedArrayCreateFromConstructor;
+}
+
+var typedArrayConstructors;
+var hasRequiredTypedArrayConstructors;
+
+function requireTypedArrayConstructors () {
+	if (hasRequiredTypedArrayConstructors) return typedArrayConstructors;
+	hasRequiredTypedArrayConstructors = 1;
+
+	var GetIntrinsic = /*@__PURE__*/ requireGetIntrinsic$1();
+
+	var constructors = {
+		__proto__: null,
+		$Int8Array: GetIntrinsic('%Int8Array%', true),
+		$Uint8Array: GetIntrinsic('%Uint8Array%', true),
+		$Uint8ClampedArray: GetIntrinsic('%Uint8ClampedArray%', true),
+		$Int16Array: GetIntrinsic('%Int16Array%', true),
+		$Uint16Array: GetIntrinsic('%Uint16Array%', true),
+		$Int32Array: GetIntrinsic('%Int32Array%', true),
+		$Uint32Array: GetIntrinsic('%Uint32Array%', true),
+		$BigInt64Array: GetIntrinsic('%BigInt64Array%', true),
+		$BigUint64Array: GetIntrinsic('%BigUint64Array%', true),
+		$Float16Array: GetIntrinsic('%Float16Array%', true),
+		$Float32Array: GetIntrinsic('%Float32Array%', true),
+		$Float64Array: GetIntrinsic('%Float64Array%', true)
+	};
+
+	typedArrayConstructors = function getConstructor(kind) {
+		return constructors['$' + kind];
+	};
+	return typedArrayConstructors;
+}
+
+var TypedArraySpeciesCreate;
+var hasRequiredTypedArraySpeciesCreate;
+
+function requireTypedArraySpeciesCreate () {
+	if (hasRequiredTypedArraySpeciesCreate) return TypedArraySpeciesCreate;
+	hasRequiredTypedArraySpeciesCreate = 1;
+
+	var $SyntaxError = /*@__PURE__*/ requireSyntax();
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+	var availableTypedArrays = /*@__PURE__*/ requireAvailableTypedArrays()();
+
+	var IsArray = requireIsArray();
+	var SpeciesConstructor = requireSpeciesConstructor();
+	var TypedArrayCreateFromConstructor = requireTypedArrayCreateFromConstructor();
+
+	var getConstructor = requireTypedArrayConstructors();
+
+	// https://262.ecma-international.org/15.0/#typedarray-species-create
+
+	TypedArraySpeciesCreate = function TypedArraySpeciesCreate(exemplar, argumentList) {
+		if (availableTypedArrays.length === 0) {
+			throw new $SyntaxError('Assertion failed: Typed Arrays are not supported in this environment');
+		}
+
+		var kind = whichTypedArray(exemplar);
+		if (!kind) {
+			throw new $TypeError('Assertion failed: exemplar must be a TypedArray'); // step 1
+		}
+		if (!IsArray(argumentList)) {
+			throw new $TypeError('Assertion failed: `argumentList` must be a List'); // step 1
+		}
+
+		var defaultConstructor = getConstructor(kind); // step 2
+		if (typeof defaultConstructor !== 'function') {
+			throw new $SyntaxError('Assertion failed: `constructor` of `exemplar` (' + kind + ') must exist. Please report this!');
+		}
+		var constructor = SpeciesConstructor(exemplar, defaultConstructor); // step 3
+
+		return TypedArrayCreateFromConstructor(constructor, argumentList); // step 4
+	};
+	return TypedArraySpeciesCreate;
+}
+
+var implementation;
+var hasRequiredImplementation;
+
+function requireImplementation () {
+	if (hasRequiredImplementation) return implementation;
+	hasRequiredImplementation = 1;
+
+	var $TypeError = /*@__PURE__*/ requireType();
+
+	var Get = /*@__PURE__*/ requireGet();
+	var GetValueFromBuffer = /*@__PURE__*/ requireGetValueFromBuffer();
+	var IsDetachedBuffer = /*@__PURE__*/ requireIsDetachedBuffer();
+	var max = /*@__PURE__*/ requireMax();
+	var min = /*@__PURE__*/ requireMin();
+	var Set = /*@__PURE__*/ require_Set();
+	var SetValueInBuffer = /*@__PURE__*/ requireSetValueInBuffer();
+	var ToIntegerOrInfinity = /*@__PURE__*/ requireToIntegerOrInfinity();
+	var ToString = /*@__PURE__*/ requireToString();
+	var TypedArrayElementSize = /*@__PURE__*/ requireTypedArrayElementSize();
+	var TypedArrayElementType = /*@__PURE__*/ requireTypedArrayElementType();
+	var TypedArraySpeciesCreate = /*@__PURE__*/ requireTypedArraySpeciesCreate();
+	var ValidateTypedArray = /*@__PURE__*/ requireValidateTypedArray();
+
+	var typedArrayBuffer = /*@__PURE__*/ requireTypedArrayBuffer();
+	var typedArrayByteOffset = /*@__PURE__*/ requireTypedArrayByteOffset();
+
+	// https://tc39.es/ecma262/#sec-%typedarray%.prototype.slice
+
+	implementation = function slice(start, end) {
+		var O = this; // step 1
+
+		ValidateTypedArray(O, 'SEQ-CST'); // step 2
+
+		// 3. Let len be O.[[ArrayLength]].
+		var len = O.length; // steps 3
+
+		var relativeStart = ToIntegerOrInfinity(start); // step 4
+
+		var k;
+		if (relativeStart === -Infinity) {
+			k = 0; // step 5
+		} else if (relativeStart < 0) {
+			k = max(len + relativeStart, 0); // step 6
+		} else {
+			k = min(relativeStart, len); // step 7
+		}
+
+		var relativeEnd = typeof end === 'undefined' ? len : ToIntegerOrInfinity(end); // step 8
+
+		var final;
+		if (relativeEnd === -Infinity) {
+			final = 0; // step 9
+		} else if (relativeEnd < 0) {
+			final = max(len + relativeEnd, 0); // step 10
+		} else {
+			final = min(relativeEnd, len); // step 11
+		}
+
+		var count = max(final - k, 0); // step 12
+
+		var A = TypedArraySpeciesCreate(O, [count]); // step 13
+
+		if (count > 0) { // step 14
+			if (IsDetachedBuffer(typedArrayBuffer(O))) {
+				throw new $TypeError('Cannot use a Typed Array with an underlying ArrayBuffer that is detached'); // step 14.a
+			}
+			var srcType = TypedArrayElementType(O); // step 14.b
+			var targetType = TypedArrayElementType(A); // step 14.c
+			if (srcType === targetType) { // step 14.d
+				//  1. NOTE: The transfer must be performed in a manner that preserves the bit-level encoding of the source data.
+				var srcBuffer = typedArrayBuffer(O); // step 14.d.ii
+				var targetBuffer = typedArrayBuffer(A); // step 14.d.iii
+				var elementSize = TypedArrayElementSize(O); // step 14.d.iv
+				var srcByteOffset = typedArrayByteOffset(O); // step 14.d.v
+				var srcByteIndex = (k * elementSize) + srcByteOffset; // step 14.d.vi
+				var targetByteIndex = typedArrayByteOffset(A); // step 14.d.vii
+				var limit = targetByteIndex + (count * elementSize); // step 14.d.viii
+				while (targetByteIndex < limit) { // step 14.d.ix
+					var value = GetValueFromBuffer(srcBuffer, srcByteIndex, 'UINT8', true, 'UNORDERED'); // step 14.d.ix.1
+					SetValueInBuffer(targetBuffer, targetByteIndex, 'UINT8', value, true, 'UNORDERED'); // step 14.d.ix.2
+					srcByteIndex += 1; // step 14.d.ix.3
+					targetByteIndex += 1; // step 14.d.ix.4
+				}
+			} else { // step 14.e
+				var n = 0; // step 14.e.i
+				while (k < final) { // step 14.e.ii
+					var Pk = ToString(k); // step 14.e.ii.1
+					var kValue = Get(O, Pk); // step 14.e.ii.2
+					Set(A, ToString(n), kValue, true); // step 14.e.ii.3
+					k += 1; // step 14.e.ii.4
+					n += 1; // step 14.e.ii.5
+				}
+			}
+		}
+
+		return A; // step 15
+	};
+	return implementation;
+}
+
+var polyfill;
+var hasRequiredPolyfill;
+
+function requirePolyfill () {
+	if (hasRequiredPolyfill) return polyfill;
+	hasRequiredPolyfill = 1;
+
+	var implementation = requireImplementation();
+
+	polyfill = function getPolyfill() {
+		if (typeof Uint8Array === 'function' && Uint8Array.prototype.slice) {
+			// V8 4.5 and 4.6 (node 4 and 5) throw when `this.constructor` is not a Typed Array constructor, which includes every Buffer
+			var ta = new Uint8Array(1);
+			ta.constructor = function (length) {
+				return new Uint8Array(length);
+			};
+			try {
+				ta.slice();
+			} catch (e) {
+				return implementation;
+			}
+			return Uint8Array.prototype.slice;
+		}
+		return implementation;
+	};
+	return polyfill;
+}
+
+var shim;
+var hasRequiredShim;
+
+function requireShim () {
+	if (hasRequiredShim) return shim;
+	hasRequiredShim = 1;
+
+	var define = requireDefineProperties();
+	var getProto = requireGetProto();
+
+	var getPolyfill = requirePolyfill();
+
+	shim = function shimTypedArraySlice() {
+		if (typeof Uint8Array === 'function') {
+			var polyfill = getPolyfill();
+			var proto = getProto(Uint8Array.prototype);
+			define(
+				proto,
+				{ slice: polyfill },
+				{ slice: function () { return proto.slice !== polyfill; } }
+			);
+		}
+
+		return polyfill;
+	};
+	return shim;
+}
+
+var typedarray_prototype_slice;
+var hasRequiredTypedarray_prototype_slice;
+
+function requireTypedarray_prototype_slice () {
+	if (hasRequiredTypedarray_prototype_slice) return typedarray_prototype_slice;
+	hasRequiredTypedarray_prototype_slice = 1;
+
+	var define = requireDefineProperties();
+	var callBind = requireCallBind();
+
+	var implementation = requireImplementation();
+	var getPolyfill = requirePolyfill();
+	var shim = requireShim();
+
+	var bound = callBind(getPolyfill());
+
+	define(bound, {
+		getPolyfill: getPolyfill,
+		implementation: implementation,
+		shim: shim
+	});
+
+	typedarray_prototype_slice = bound;
+	return typedarray_prototype_slice;
+}
+
 var traverse;
 var hasRequiredTraverse;
 
 function requireTraverse () {
 	if (hasRequiredTraverse) return traverse;
 	hasRequiredTraverse = 1;
-	traverse = Traverse;
-	function Traverse (obj) {
-	    if (!(this instanceof Traverse)) return new Traverse(obj);
-	    this.value = obj;
+	var whichTypedArray = /*@__PURE__*/ requireWhichTypedArray();
+	var taSlice = requireTypedarray_prototype_slice();
+	var gopd = /*@__PURE__*/ requireGopd();
+	var defineDataProperty = /*@__PURE__*/ requireDefineDataProperty();
+	var ToPrimitive = requireEs2015();
+
+	// TODO: use call-bind, is-date, is-regex, is-string, is-boolean-object, is-number-object
+	function toS(obj) { return Object.prototype.toString.call(obj); }
+	function isDate(obj) { return toS(obj) === '[object Date]'; }
+	function isRegExp(obj) { return toS(obj) === '[object RegExp]'; }
+	function isError(obj) { return toS(obj) === '[object Error]'; }
+	function isBoolean(obj) { return toS(obj) === '[object Boolean]'; }
+	function isNumber(obj) { return toS(obj) === '[object Number]'; }
+	function isString(obj) { return toS(obj) === '[object String]'; }
+
+	// TODO: use isarray
+	var isArray = Array.isArray || function isArray(xs) {
+		return Object.prototype.toString.call(xs) === '[object Array]';
+	};
+
+	// TODO: use for-each?
+	function forEach(xs, fn) {
+		if (xs.forEach) { return xs.forEach(fn); }
+		for (var i = 0; i < xs.length; i++) {
+			fn(xs[i], i, xs);
+		}
+		return void undefined;
 	}
 
+	// TODO: use object-keys
+	var objectKeys = Object.keys || function keys(obj) {
+		var res = [];
+		for (var key in obj) { res[res.length] = key; } // eslint-disable-line no-restricted-syntax
+		return res;
+	};
+
+	var propertyIsEnumerable = Object.prototype.propertyIsEnumerable;
+	var getOwnPropertySymbols = Object.getOwnPropertySymbols; // eslint-disable-line id-length
+
+	// TODO: use reflect.ownkeys and filter out non-enumerables
+	function ownEnumerableKeys(obj) {
+		var res = objectKeys(obj);
+
+		// Include enumerable symbol properties.
+		if (getOwnPropertySymbols) {
+			var symbols = getOwnPropertySymbols(obj);
+			for (var i = 0; i < symbols.length; i++) {
+				if (propertyIsEnumerable.call(obj, symbols[i])) {
+					res[res.length] = symbols[i];
+				}
+			}
+		}
+		return res;
+	}
+
+	// TODO: use object.hasown
+	var hasOwnProperty = Object.prototype.hasOwnProperty || function (obj, key) {
+		return key in obj;
+	};
+
+	function isWritable(object, key) {
+		if (typeof gopd !== 'function') {
+			return true;
+		}
+
+		var desc = gopd(object, key);
+		return !desc || !desc.writable;
+	}
+
+	var maxArrayLength = 4294967295;
+
+	function isIndex(key) {
+		if (typeof key === 'symbol') {
+			return false;
+		}
+		var index = Number(key);
+		return index >= 0
+			&& index < maxArrayLength
+			&& index % 1 === 0
+			&& String(index) === String(key);
+	}
+
+	function countBelow(ascending, index) {
+		var low = 0;
+		var high = ascending.length;
+		while (low < high) {
+			var middle = Math.floor((low + high) / 2);
+			if (ascending[middle] < index) {
+				low = middle + 1;
+			} else {
+				high = middle;
+			}
+		}
+		return low;
+	}
+
+	// While an array's children are walked, `spliced` holds, in ascending order, the index that each
+	// child spliced out of it so far had when that walk began. This is enough to tell which children
+	// are gone, and where each remaining one is now, however many went away and in whatever order.
+	// Nothing but a splice moves a child, so for every other kind of parent `spliced` stays empty.
+	function wasSpliced(key, spliced) {
+		return spliced.length > 0
+			&& isIndex(key)
+			&& spliced[countBelow(spliced, Number(key))] === Number(key);
+	}
+
+	function shiftedKey(key, spliced) {
+		if (spliced.length === 0 || !isIndex(key)) {
+			return key;
+		}
+		var shifted = Number(key) - countBelow(spliced, Number(key));
+		return typeof key === 'number' ? shifted : String(shifted);
+	}
+
+	// where `__proto__` is an accessor on Object.prototype, assigning it on an object
+	// that lacks it as an own property replaces the [[Prototype]], instead of creating it.
+	// in older engines it is magic on every object, so there is no own `__proto__` to preserve.
+	var hasProtoAccessor = typeof gopd === 'function' && !!gopd(Object.prototype, '__proto__');
+
+	function setProperty(object, key, value) {
+		if (hasProtoAccessor && key === '__proto__' && !hasOwnProperty.call(object, key)) {
+			defineDataProperty(object, key, value);
+		} else {
+			object[key] = value; // eslint-disable-line no-param-reassign
+		}
+	}
+
+	// where `__proto__` is magic, reading or assigning it only ever reaches the [[Prototype]],
+	// even on an object that has it as an own property.
+	var hasMagicProto = !hasProtoAccessor && {}.__proto__ === Object.prototype;
+
+	// TODO: use es-abstract's ToPropertyKey semantics
+	function toSettableKey(segment) {
+		// a segment that is an object would otherwise be coerced anew on every use, and need not produce the same key each time
+		var primitive = ToPrimitive(segment, String);
+		var key = typeof primitive === 'symbol' ? primitive : String(primitive);
+		if (hasMagicProto && key === '__proto__') {
+			throw new TypeError('`__proto__` can not be set as a property in this engine');
+		}
+		return key;
+	}
+
+	function setOwnProperty(object, key, value) {
+
+		// this file is sloppy, so the assignment is repeated here, where a failed one throws
+		if (hasProtoAccessor && key === '__proto__' && !hasOwnProperty.call(object, key)) {
+			defineDataProperty(object, key, value);
+		} else {
+			object[key] = value; // eslint-disable-line no-param-reassign
+		}
+		// a primitive can not gain an own property; when assigning one does not throw,
+		// the property would be read from, or written to, a built-in prototype
+		if (Object(object) !== object) {
+			throw new TypeError('Cannot create property `' + String(key) + '` on a ' + typeof object);
+		}
+	}
+
+	var gPO = Object.getPrototypeOf;
+	// TODO: use get-proto
+	function getProto(obj) {
+		return gPO ? gPO(obj) : obj.__proto__;
+	}
+
+	var sPO = Object.setPrototypeOf;
+	// TODO: use set-proto
+	function setProto(obj, proto) {
+		if (sPO) {
+			sPO(obj, proto);
+		} else {
+			obj.__proto__ = proto; // eslint-disable-line no-param-reassign
+		}
+	}
+
+	function copyBoxed(src, valueOf) {
+		var primitive;
+		try {
+			primitive = valueOf.call(src);
+		} catch (e) {
+			// an object that only claims to be a boxed primitive, via Symbol.toStringTag, is handled as before
+			return Object(src);
+		}
+		var dst = Object(primitive);
+		var proto = getProto(src);
+		if (proto && proto !== getProto(dst)) {
+			setProto(dst, proto);
+		}
+		return dst;
+	}
+
+	// a String object's characters are its own read-only properties, which a copy made from its value already has
+	function isStringCharacter(obj, key) {
+		return isString(obj) && isIndex(key) && Number(key) < obj.length;
+	}
+
+	function copy(src, options) {
+		if (typeof src === 'object' && src !== null) {
+			var dst;
+
+			if (isArray(src)) {
+				dst = [];
+			} else if (isDate(src)) {
+				dst = new Date(src.getTime ? src.getTime() : src);
+			} else if (isRegExp(src)) {
+				dst = new RegExp(src);
+			} else if (isBoolean(src)) {
+				dst = copyBoxed(src, Boolean.prototype.valueOf);
+			} else if (isNumber(src)) {
+				dst = copyBoxed(src, Number.prototype.valueOf);
+			} else if (isString(src)) {
+				dst = copyBoxed(src, String.prototype.valueOf);
+			} else {
+				var ta = whichTypedArray(src);
+				if (ta) {
+					return taSlice(src);
+				} else if (Object.create && Object.getPrototypeOf) {
+					dst = Object.create(Object.getPrototypeOf(src));
+				} else if (src.constructor === Object) {
+					dst = {};
+				} else {
+					var proto = (src.constructor && src.constructor.prototype)
+						|| src.__proto__
+						|| {};
+					var T = function T() {}; // eslint-disable-line func-style, func-name-matching
+					T.prototype = proto;
+					dst = new T();
+				}
+			}
+
+			// an Error's message is usually its own non-enumerable property,
+			// so the keys below leave it out
+			if (isError(src)) { defineDataProperty(dst, 'message', src.message); }
+
+			var iteratorFunction = options.includeSymbols ? ownEnumerableKeys : objectKeys;
+			forEach(iteratorFunction(src), function (key) {
+				if (!isStringCharacter(dst, key)) {
+					setProperty(dst, key, src[key]);
+				}
+			});
+			return dst;
+		}
+		return src;
+	}
+
+	/** @type {TraverseOptions} */
+	var emptyNull = { __proto__: null };
+
+	/** @type {(options: TraverseOptions | null | undefined) => TraverseOptions} */
+	function getOptions(options) {
+		return options == null ? emptyNull : options;
+	}
+
+	function walk(root, cb) {
+		var path = [];
+		var parents = [];
+		var alive = true;
+		var options = arguments.length > 2 ? arguments[2] : emptyNull;
+		var iteratorFunction = options.includeSymbols ? ownEnumerableKeys : objectKeys;
+		var immutable = !!options.immutable;
+
+		return (function walker(node_, splicedSiblings, originalKey) {
+			var node = immutable ? copy(node_, options) : node_;
+			var modifiers = { __proto__: null };
+
+			var keepGoing = true;
+
+			var state = {
+				node: node,
+				node_: node_,
+				path: [].concat(path),
+				parent: parents[parents.length - 1],
+				parents: parents,
+				key: path[path.length - 1],
+				removedKeys: { __proto__: null },
+				isRoot: path.length === 0,
+				level: path.length,
+				circular: null,
+				update: function (x, stopHere) {
+					// once this node is spliced out, its key belongs to whichever sibling took its place
+					if (!state.isRoot && !wasSpliced(originalKey, splicedSiblings)) {
+						setProperty(state.parent.node, state.key, x);
+					}
+					state.node = x;
+					if (stopHere) { keepGoing = false; }
+				},
+				delete: function (stopHere) {
+					if (!wasSpliced(originalKey, splicedSiblings)) {
+						delete state.parent.node[state.key];
+						state.parent.removedKeys[state.key] = true;
+					}
+					if (stopHere) { keepGoing = false; }
+				},
+				remove: function (stopHere) {
+					if (isArray(state.parent.node) && isIndex(originalKey)) {
+						var index = Number(originalKey);
+						var at = countBelow(splicedSiblings, index);
+						// once this node is spliced out, its slot holds the next sibling still there,
+						// and removing again removes that one, as it always has
+						while (splicedSiblings[at] === index) {
+							index += 1;
+							at += 1;
+						}
+						if (index - at < state.parent.node.length) {
+							state.parent.node.splice(index - at, 1);
+							splicedSiblings.splice(at, 0, index);
+							state.parent.removedKeys[state.key] = true;
+						}
+						if (stopHere) { keepGoing = false; }
+					} else {
+						state.delete(stopHere);
+					}
+				},
+				keys: null,
+				before: function (f) { modifiers.before = f; },
+				after: function (f) { modifiers.after = f; },
+				pre: function (f) { modifiers.pre = f; },
+				post: function (f) { modifiers.post = f; },
+				stop: function () { alive = false; },
+				block: function () { keepGoing = false; },
+			};
+
+			if (!alive) { return state; }
+
+			function updateState() {
+				if (typeof state.node === 'object' && state.node !== null) {
+					var nodeKeys = iteratorFunction(state.node);
+					// keys assigned by the callback are kept unless it replaced the node with a new object
+					if (!state.keys || (state.node !== node && state.node !== node_)) {
+						state.keys = nodeKeys;
+					}
+
+					// a node whose children the callback chose not to visit is still not a leaf
+					state.isLeaf = nodeKeys.length === 0;
+
+					for (var i = 0; i < parents.length; i++) {
+						if (parents[i].node_ === node_) {
+							state.circular = parents[i];
+							break; // eslint-disable-line no-restricted-syntax
+						}
+					}
+				} else {
+					state.isLeaf = true;
+					state.keys = null;
+				}
+
+				state.notLeaf = !state.isLeaf;
+				state.notRoot = !state.isRoot;
+			}
+
+			updateState();
+
+			// use return values to update if defined
+			var ret = cb.call(state, state.node);
+			if (ret !== undefined && state.update) { state.update(ret); }
+
+			if (modifiers.before) { modifiers.before.call(state, state.node); }
+
+			if (!keepGoing) { return state; }
+
+			if (
+				typeof state.node === 'object'
+				&& state.node !== null
+				&& !state.circular
+			) {
+				// before this node is among the parents, so it is not its own circular
+				updateState();
+
+				parents[parents.length] = state;
+
+				var splicedChildren = [];
+
+				forEach(state.keys, function (listedKey, i) {
+					// a child can only be gone before its turn if custom `keys` list it more than once
+					if (wasSpliced(listedKey, splicedChildren)) { return; }
+
+					var key = shiftedKey(listedKey, splicedChildren);
+
+					path[path.length] = (key);
+
+					if (modifiers.pre) { modifiers.pre.call(state, state.node[key], key); }
+
+					var child = walker(state.node[key], splicedChildren, listedKey);
+
+					if (immutable && !wasSpliced(listedKey, splicedChildren)) {
+						// not `key`: a sibling spliced during this child's walk will have moved it
+						var writeKey = shiftedKey(listedKey, splicedChildren);
+						if (
+							hasOwnProperty.call(state.node, writeKey)
+							&& !isWritable(state.node, writeKey)
+						) {
+							state.node[writeKey] = child.node;
+						}
+					}
+
+					child.isLast = i === state.keys.length - 1;
+					child.isFirst = i === 0;
+
+					if (modifiers.post) { modifiers.post.call(state, child); }
+
+					path.pop();
+				});
+				parents.pop();
+			}
+
+			if (modifiers.after) { modifiers.after.call(state, state.node); }
+
+			return state;
+		}(root, [])).node;
+	}
+
+	/** @typedef {{ immutable?: boolean, includeSymbols?: boolean }} TraverseOptions */
+
+	/**
+	 * A traverse constructor
+	 * @param {object} obj - the object to traverse
+	 * @param {TraverseOptions | null | undefined} [options] - options for the traverse
+	 * @constructor
+	 */
+	function Traverse(obj) {
+		if (!(this instanceof Traverse)) {
+			return new Traverse(obj, getOptions(arguments.length > 1 ? arguments[1] : null));
+		}
+		/** @type {TraverseOptions} */
+		this.options = getOptions(arguments.length > 1 ? arguments[1] : null);
+		this.value = obj;
+	}
+
+	/** @type {(ps: PropertyKey[]) => Traverse['value']} */
 	Traverse.prototype.get = function (ps) {
-	    var node = this.value;
-	    for (var i = 0; i < ps.length; i ++) {
-	        var key = ps[i];
-	        if (!Object.hasOwnProperty.call(node, key)) {
-	            node = undefined;
-	            break;
-	        }
-	        node = node[key];
-	    }
-	    return node;
+		var node = this.value;
+		for (var i = 0; i < ps.length; i++) {
+			var key = ps[i];
+			// a symbol path segment is looked up whether or not `includeSymbols` is set
+			if (
+				node == null
+				|| !hasOwnProperty.call(node, key)
+			) {
+				return void undefined;
+			}
+			node = node[key];
+		}
+		return node;
+	};
+
+	/** @type {(ps: PropertyKey[]) => boolean} */
+	Traverse.prototype.has = function (ps) {
+		var node = this.value;
+		// TODO: remove ps.length check
+		if (!node && ps.length > 0) {
+			return false;
+		}
+		for (var i = 0; i < ps.length; i++) {
+			var key = ps[i];
+			if (
+				node == null
+				|| !hasOwnProperty.call(node, key)
+			) {
+				return false;
+			}
+			node = node[key];
+		}
+		return true;
 	};
 
 	Traverse.prototype.set = function (ps, value) {
-	    var node = this.value;
-	    for (var i = 0; i < ps.length - 1; i ++) {
-	        var key = ps[i];
-	        if (!Object.hasOwnProperty.call(node, key)) node[key] = {};
-	        node = node[key];
-	    }
-	    node[ps[i]] = value;
-	    return value;
+		var node = this.value;
+		for (var i = 0; i < ps.length - 1; i++) {
+			var key = toSettableKey(ps[i]);
+			if (!hasOwnProperty.call(node, key)) {
+				setOwnProperty(node, key, {});
+				// an inherited setter, or a Proxy, can accept the assignment without creating the property;
+				// the next node would then be read from wherever the key is inherited from
+				if (!hasOwnProperty.call(node, key)) {
+					throw new TypeError('Cannot create property `' + String(key) + '` as an own property');
+				}
+			}
+			node = node[key];
+		}
+		setOwnProperty(node, toSettableKey(ps[i]), value);
+		return value;
 	};
 
 	Traverse.prototype.map = function (cb) {
-	    return walk(this.value, cb, true);
+		return walk(this.value, cb, { __proto__: null, immutable: true, includeSymbols: !!this.options.includeSymbols });
 	};
 
 	Traverse.prototype.forEach = function (cb) {
-	    this.value = walk(this.value, cb, false);
-	    return this.value;
+		this.value = walk(this.value, cb, this.options);
+		return this.value;
 	};
 
 	Traverse.prototype.reduce = function (cb, init) {
-	    var skip = arguments.length === 1;
-	    var acc = skip ? this.value : init;
-	    this.forEach(function (x) {
-	        if (!this.isRoot || !skip) {
-	            acc = cb.call(this, acc, x);
-	        }
-	    });
-	    return acc;
+		var skip = arguments.length === 1;
+		var acc = skip ? this.value : init;
+		this.forEach(function (x) {
+			if (!this.isRoot || !skip) {
+				acc = cb.call(this, acc, x);
+			}
+		});
+		return acc;
 	};
 
 	Traverse.prototype.deepEqual = function (obj) {
-	    if (arguments.length !== 1) {
-	        throw new Error(
-	            'deepEqual requires exactly one object to compare against'
-	        );
-	    }
-	    
-	    var equal = true;
-	    var node = obj;
-	    
-	    this.forEach(function (y) {
-	        var notEqual = (function () {
-	            equal = false;
-	            //this.stop();
-	            return undefined;
-	        }).bind(this);
-	        
-	        //if (node === undefined || node === null) return notEqual();
-	        
-	        if (!this.isRoot) {
-	        /*
+		if (arguments.length !== 1) {
+			throw new Error('deepEqual requires exactly one object to compare against');
+		}
+
+		var equal = true;
+		function notEqual() {
+			equal = false;
+			// this.stop();
+			return undefined;
+		}
+
+		var node = obj;
+
+		this.forEach(function (y) { // eslint-disable-line consistent-return, max-statements
+
+			// if (node === undefined || node === null) return notEqual();
+
+			if (!this.isRoot) {
+				/*
 	            if (!Object.hasOwnProperty.call(node, this.key)) {
 	                return notEqual();
 	            }
 	        */
-	            if (typeof node !== 'object') return notEqual();
-	            node = node[this.key];
-	        }
-	        
-	        var x = node;
-	        
-	        this.post(function () {
-	            node = x;
-	        });
-	        
-	        var toS = function (o) {
-	            return Object.prototype.toString.call(o);
-	        };
-	        
-	        if (this.circular) {
-	            if (Traverse(obj).get(this.circular.path) !== x) notEqual();
-	        }
-	        else if (typeof x !== typeof y) {
-	            notEqual();
-	        }
-	        else if (x === null || y === null || x === undefined || y === undefined) {
-	            if (x !== y) notEqual();
-	        }
-	        else if (x.__proto__ !== y.__proto__) {
-	            notEqual();
-	        }
-	        else if (x === y) ;
-	        else if (typeof x === 'function') {
-	            if (x instanceof RegExp) {
-	                // both regexps on account of the __proto__ check
-	                if (x.toString() != y.toString()) notEqual();
-	            }
-	            else if (x !== y) notEqual();
-	        }
-	        else if (typeof x === 'object') {
-	            if (toS(y) === '[object Arguments]'
+				if (typeof node !== 'object') { return notEqual(); }
+				node = node[this.key];
+			}
+
+			var x = node;
+
+			this.post(function () {
+				node = x;
+			});
+
+			if (this.circular) {
+				if (new Traverse(obj).get(this.circular.path) !== x) { notEqual(); }
+			} else if (typeof x !== typeof y) {
+				notEqual();
+			} else if (x === null || y === null || x === undefined || y === undefined) {
+				if (x !== y) { notEqual(); }
+			} else if (x.__proto__ !== y.__proto__) {
+				notEqual();
+			} else if (x === y) ; else if (typeof x === 'function') {
+				if (x instanceof RegExp) {
+					// both regexps on account of the __proto__ check
+					if (String(x) !== String(y)) { notEqual(); }
+				} else if (x !== y) { notEqual(); }
+			} else if (typeof x === 'object') {
+				if (toS(y) === '[object Arguments]'
 	            || toS(x) === '[object Arguments]') {
-	                if (toS(x) !== toS(y)) {
-	                    notEqual();
-	                }
-	            }
-	            else if (x instanceof Date || y instanceof Date) {
-	                if (!(x instanceof Date) || !(y instanceof Date)
+					if (toS(x) !== toS(y)) {
+						notEqual();
+					}
+				} else if (toS(y) === '[object RegExp]'
+	            || toS(x) === '[object RegExp]') {
+					if (!x || !y || x.toString() !== y.toString()) { notEqual(); }
+				} else if (x instanceof Date || y instanceof Date) {
+					if (!(x instanceof Date) || !(y instanceof Date)
 	                || x.getTime() !== y.getTime()) {
-	                    notEqual();
-	                }
-	            }
-	            else {
-	                var kx = Object.keys(x);
-	                var ky = Object.keys(y);
-	                if (kx.length !== ky.length) return notEqual();
-	                for (var i = 0; i < kx.length; i++) {
-	                    var k = kx[i];
-	                    if (!Object.hasOwnProperty.call(y, k)) {
-	                        notEqual();
-	                    }
-	                }
-	            }
-	        }
-	    });
-	    
-	    return equal;
+						notEqual();
+					}
+				} else {
+					var kx = Object.keys(x);
+					var ky = Object.keys(y);
+					if (kx.length !== ky.length) { return notEqual(); }
+					for (var i = 0; i < kx.length; i++) {
+						var k = kx[i];
+						if (!Object.hasOwnProperty.call(y, k)) {
+							notEqual();
+						}
+					}
+				}
+			}
+		});
+
+		return equal;
 	};
 
 	Traverse.prototype.paths = function () {
-	    var acc = [];
-	    this.forEach(function (x) {
-	        acc.push(this.path); 
-	    });
-	    return acc;
+		var acc = [];
+		this.forEach(function () {
+			acc[acc.length] = this.path;
+		});
+		return acc;
 	};
 
 	Traverse.prototype.nodes = function () {
-	    var acc = [];
-	    this.forEach(function (x) {
-	        acc.push(this.node);
-	    });
-	    return acc;
+		var acc = [];
+		this.forEach(function () {
+			acc[acc.length] = this.node;
+		});
+		return acc;
 	};
 
 	Traverse.prototype.clone = function () {
-	    var parents = [], nodes = [];
-	    
-	    return (function clone (src) {
-	        for (var i = 0; i < parents.length; i++) {
-	            if (parents[i] === src) {
-	                return nodes[i];
-	            }
-	        }
-	        
-	        if (typeof src === 'object' && src !== null) {
-	            var dst = copy(src);
-	            
-	            parents.push(src);
-	            nodes.push(dst);
-	            
-	            Object.keys(src).forEach(function (key) {
-	                dst[key] = clone(src[key]);
-	            });
-	            
-	            parents.pop();
-	            nodes.pop();
-	            return dst;
-	        }
-	        else {
-	            return src;
-	        }
-	    })(this.value);
+		var parents = [];
+		var nodes = [];
+		var options = this.options;
+
+		if (whichTypedArray(this.value)) {
+			return taSlice(this.value);
+		}
+
+		return (function clone(src) {
+			for (var i = 0; i < parents.length; i++) {
+				if (parents[i] === src) {
+					return nodes[i];
+				}
+			}
+
+			if (typeof src === 'object' && src !== null) {
+				var dst = copy(src, options);
+
+				parents[parents.length] = (src);
+				nodes[nodes.length] = (dst);
+
+				var iteratorFunction = options.includeSymbols ? ownEnumerableKeys : objectKeys;
+				forEach(iteratorFunction(src), function (key) {
+					if (!isStringCharacter(dst, key)) {
+						setProperty(dst, key, clone(src[key]));
+					}
+				});
+
+				parents.pop();
+				nodes.pop();
+				return dst;
+			}
+
+			return src;
+
+		}(this.value));
 	};
 
-	function walk (root, cb, immutable) {
-	    var path = [];
-	    var parents = [];
-	    var alive = true;
-	    
-	    return (function walker (node_) {
-	        var node = immutable ? copy(node_) : node_;
-	        var modifiers = {};
-	        
-	        var state = {
-	            node : node,
-	            node_ : node_,
-	            path : [].concat(path),
-	            parent : parents.slice(-1)[0],
-	            key : path.slice(-1)[0],
-	            isRoot : path.length === 0,
-	            level : path.length,
-	            circular : null,
-	            update : function (x) {
-	                if (!state.isRoot) {
-	                    state.parent.node[state.key] = x;
-	                }
-	                state.node = x;
-	            },
-	            'delete' : function () {
-	                delete state.parent.node[state.key];
-	            },
-	            remove : function () {
-	                if (Array.isArray(state.parent.node)) {
-	                    state.parent.node.splice(state.key, 1);
-	                }
-	                else {
-	                    delete state.parent.node[state.key];
-	                }
-	            },
-	            before : function (f) { modifiers.before = f; },
-	            after : function (f) { modifiers.after = f; },
-	            pre : function (f) { modifiers.pre = f; },
-	            post : function (f) { modifiers.post = f; },
-	            stop : function () { alive = false; }
-	        };
-	        
-	        if (!alive) return state;
-	        
-	        if (typeof node === 'object' && node !== null) {
-	            state.isLeaf = Object.keys(node).length == 0;
-	            
-	            for (var i = 0; i < parents.length; i++) {
-	                if (parents[i].node_ === node_) {
-	                    state.circular = parents[i];
-	                    break;
-	                }
-	            }
-	        }
-	        else {
-	            state.isLeaf = true;
-	        }
-	        
-	        state.notLeaf = !state.isLeaf;
-	        state.notRoot = !state.isRoot;
-	        
-	        // use return values to update if defined
-	        var ret = cb.call(state, state.node);
-	        if (ret !== undefined && state.update) state.update(ret);
-	        if (modifiers.before) modifiers.before.call(state, state.node);
-	        
-	        if (typeof state.node == 'object'
-	        && state.node !== null && !state.circular) {
-	            parents.push(state);
-	            
-	            var keys = Object.keys(state.node);
-	            keys.forEach(function (key, i) {
-	                path.push(key);
-	                
-	                if (modifiers.pre) modifiers.pre.call(state, state.node[key], key);
-	                
-	                var child = walker(state.node[key]);
-	                if (immutable && Object.hasOwnProperty.call(state.node, key)) {
-	                    state.node[key] = child.node;
-	                }
-	                
-	                child.isLast = i == keys.length - 1;
-	                child.isFirst = i == 0;
-	                
-	                if (modifiers.post) modifiers.post.call(state, child);
-	                
-	                path.pop();
-	            });
-	            parents.pop();
-	        }
-	        
-	        if (modifiers.after) modifiers.after.call(state, state.node);
-	        
-	        return state;
-	    })(root).node;
-	}
-
-	Object.keys(Traverse.prototype).forEach(function (key) {
-	    Traverse[key] = function (obj) {
-	        var args = [].slice.call(arguments, 1);
-	        var t = Traverse(obj);
-	        return t[key].apply(t, args);
-	    };
+	// TODO: replace with object.assign?
+	forEach(ownEnumerableKeys(Traverse.prototype), function (key) {
+		Traverse[key] = function (obj) {
+			var args = [].slice.call(arguments, 1);
+			var t = new Traverse(obj);
+			return t[key].apply(t, args);
+		};
 	});
 
-	function copy (src) {
-	    if (typeof src === 'object' && src !== null) {
-	        var dst;
-	        
-	        if (Array.isArray(src)) {
-	            dst = [];
-	        }
-	        else if (src instanceof Date) {
-	            dst = new Date(src);
-	        }
-	        else if (src instanceof Boolean) {
-	            dst = new Boolean(src);
-	        }
-	        else if (src instanceof Number) {
-	            dst = new Number(src);
-	        }
-	        else if (src instanceof String) {
-	            dst = new String(src);
-	        }
-	        else {
-	            dst = Object.create(Object.getPrototypeOf(src));
-	        }
-	        
-	        Object.keys(src).forEach(function (key) {
-	            dst[key] = src[key];
-	        });
-	        return dst;
-	    }
-	    else return src;
-	}
+	traverse = Traverse;
 	return traverse;
 }
 
@@ -126421,6 +136921,27 @@ function requireUnzipStream () {
 	const SIG_CDIR64_LOCATOR_END = 0x07064b50;
 	const SIG_CDIR_RECORD_END    = 0x06054b50;
 
+	const DATA_DESCRIPTOR_SIZE   = 16;
+	const DATA_DESCRIPTOR64_SIZE = 24;
+	// padding the START state tolerates in front of a signature
+	const MAX_PADDING = 28;
+
+	// mirrors what the START state accepts: a known signature, possibly after some padding
+	function isRecordAt(data, offset) {
+	    for (var end = offset + MAX_PADDING; offset < end && data.readUInt16LE(offset) !== 0x4b50; offset++);
+
+	    switch (data.readUInt32LE(offset)) {
+	        case SIG_LOCAL_FILE_HEADER:
+	        case SIG_CDIR_RECORD:
+	        case SIG_CDIR64_RECORD_END:
+	        case SIG_CDIR64_LOCATOR_END:
+	        case SIG_CDIR_RECORD_END:
+	            return true;
+	        default:
+	            return false;
+	    }
+	}
+
 	function UnzipStream(options) {
 	    if (!(this instanceof UnzipStream)) {
 	        return new UnzipStream(options);
@@ -126694,33 +137215,21 @@ function requireUnzipStream () {
 	        var pattern = new Buffer(4);
 	        pattern.writeUInt32LE(SIG_DATA_DESCRIPTOR, 0);
 	        var zip64Mode = vars.extra.zip64Mode;
-	        var extraSize = zip64Mode ? 20 : 12;
 	        var searchPattern = {
 	            pattern: pattern,
-	            requiredExtraSize: extraSize
+	            // the larger descriptor layout plus the signature of the record following it
+	            requiredExtraSize: DATA_DESCRIPTOR64_SIZE - 4 + MAX_PADDING + 4
 	        };
 
 	        var matcherStream = new MatcherStream(searchPattern, function (matchedChunk, sizeSoFar) {
-	            var vars = self._readDataDescriptor(matchedChunk, zip64Mode);
-
-	            var compressedSizeMatches = vars.compressedSize === sizeSoFar;
-	            // let's also deal with archives with 4GiB+ files without zip64
-	            if (!zip64Mode && !compressedSizeMatches && sizeSoFar >= FOUR_GIGS) {
-	                var overflown = sizeSoFar - FOUR_GIGS;
-	                while (overflown >= 0) {
-	                    compressedSizeMatches = vars.compressedSize === overflown;
-	                    if (compressedSizeMatches) break;
-	                    overflown -= FOUR_GIGS;
-	                }
-	            }
-	            if (!compressedSizeMatches) { return; }
+	            var descriptorSize = self._matchDataDescriptor(matchedChunk, sizeSoFar, zip64Mode);
+	            if (!descriptorSize) { return; }
 
 	            self.state = states.FILE_DATA_END;
-	            var sliceOffset = zip64Mode ? 24 : 16;
 	            if (self.data.length > 0) {
-	                self.data = Buffer.concat([matchedChunk.slice(sliceOffset), self.data]);
+	                self.data = Buffer.concat([matchedChunk.slice(descriptorSize), self.data]);
 	            } else {
-	                self.data = matchedChunk.slice(sliceOffset);
+	                self.data = matchedChunk.slice(descriptorSize);
 	            }
 
 	            return true;
@@ -126937,6 +137446,26 @@ function requireUnzipStream () {
 	    }
 
 	    return result;
+	};
+
+	// Returns the size of the data descriptor at the start of data, or 0 if it isn't one.
+	// The signature can also occur in file data, so the compressed size has to match and
+	// a known record has to follow. Streamed zip64 archives may declare zip64 only in the
+	// central directory, therefore the layout with 8 byte sizes is always tried.
+	UnzipStream.prototype._matchDataDescriptor = function (data, sizeSoFar, zip64Mode) {
+	    if (this._readDataDescriptor(data, true).compressedSize === sizeSoFar && isRecordAt(data, DATA_DESCRIPTOR64_SIZE)) {
+	        return DATA_DESCRIPTOR64_SIZE;
+	    }
+	    if (zip64Mode) {
+	        return 0;
+	    }
+
+	    // archives with 4GiB+ files without zip64 store truncated sizes
+	    if (this._readDataDescriptor(data, false).compressedSize === sizeSoFar % FOUR_GIGS && isRecordAt(data, DATA_DESCRIPTOR_SIZE)) {
+	        return DATA_DESCRIPTOR_SIZE;
+	    }
+
+	    return 0;
 	};
 
 	UnzipStream.prototype._readDataDescriptor = function (data, zip64Mode) {
