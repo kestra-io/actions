@@ -15,14 +15,14 @@
     "node": ">=22.0.0"
   },
   "devDependencies": {
-    "@rollup/plugin-commonjs": "^29.0.3",
-    "@rollup/plugin-node-resolve": "^16.0.3",
-    "@types/node": "^26.6.4",
+    "@rollup/plugin-commonjs": "^29.1.2",
+    "@rollup/plugin-node-resolve": "^16.1.0",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "rollup": "^4.64.0",
+    "rollup": "^4.71.1",
     "rollup-plugin-esbuild": "^6.2.1",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   },
   "optionalDependencies": {
     "@rollup/rollup-linux-x64-gnu": "*"
