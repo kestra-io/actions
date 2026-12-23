@@ -60,6 +60,11 @@ on:
         required: false
         type: boolean
         default: false
+      snapshot-plugins:
+        description: 'EE plugins without a release yet to add to the image, as group:artifact:x.y.z-SNAPSHOT separated by spaces. Requires use-kestra-base-images.'
+        required: false
+        type: string
+        default: ''
 
 env:
   OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
@@ -253,13 +258,14 @@ jobs:
             echo "plugins=$PRIVATE_REPO ${{ matrix.image.plugins }}" >> $GITHUB_OUTPUT
           fi
 
-      # These plugins have no release yet, so the catalog below leaves them out. This runs before it, so that their
-      # release replaces the snapshot once there is one; the step can then be removed.
-      - name: Download unreleased EE plugins
-        if: ${{ inputs.use-kestra-base-images && matrix.image.tag != '-slim' && github.ref_name == 'develop' }}
+      # Before the catalog downloads, so that once one of these plugins is released, its release replaces the snapshot.
+      - name: Download snapshot plugins
+        if: ${{ inputs.use-kestra-base-images && matrix.image.tag != '-slim' && inputs.snapshot-plugins != '' }}
+        env:
+          SNAPSHOT_PLUGINS: ${{ inputs.snapshot-plugins }}
         run: |
           kestractl plugins download \
-            --plugins "io.kestra.plugin.ee:plugin-ee-terraform:1.0.0-SNAPSHOT io.kestra.plugin.ee:plugin-ee-opentofu:1.0.0-SNAPSHOT io.kestra.plugin.ee:plugin-ee-ansible:1.0.0-SNAPSHOT" \
+            --plugins "$SNAPSHOT_PLUGINS" \
             --maven-repository "https://europe-west1-maven.pkg.dev/kestra-host/maven-snapshot" \
             --maven-username oauth2accesstoken \
             --maven-password "${{ steps.glogin.outputs.access_token }}" \
