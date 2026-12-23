@@ -148,6 +148,13 @@ jobs:
         id: rules
         uses: kestra-io/actions/composite/code-review-merge-rules@feat/ocr-code-review-action # TODO back to @main before the merge
 
+      # The OCR action runs `npm install -g`, and the global directory of the private runner is not writable.
+      - name: Setup - npm global directory
+        shell: bash
+        run: |
+          echo "NPM_CONFIG_PREFIX=${RUNNER_TEMP}/npm-global" >> "$GITHUB_ENV"
+          echo "${RUNNER_TEMP}/npm-global/bin" >> "$GITHUB_PATH"
+
       # Checks out the base branch and fetches the pull request head objects itself, so the head's files are never
       # written to the workspace. checkpoint_range stays off: with it a later push only reviews its own commits, and
       # the gate below would pass on a blocking finding of an earlier push that is still there.
