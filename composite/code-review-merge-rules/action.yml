@@ -1,0 +1,23 @@
+name: 'Code review rules'
+description: 'Merge the repository .opencodereview/rule.json with the organization rules of kestra-io/actions into one Open Code Review rule file'
+
+# OCR uses only the first rule matching a file, so this builds one file with a single entry per path: entries with the
+# same path are joined, the repository ones first. A `rule` that is a single line ending in .md, .txt or .markdown is
+# a file, read here (OCR reads it relative to its rule.json, which would be the temp folder) from the base branch
+# checkout for the repository and from this repository for the organization, and refused when it leaves its folder.
+# include and exclude are the union of both. The logic is in merge.sh, which also runs locally.
+
+outputs:
+  rule-file:
+    description: 'Absolute path of the merged rule file, to pass to OCR as `rule`'
+    value: ${{ steps.merge.outputs.rule-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Code review - Merge the rules
+      id: merge
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/merge.sh"

@@ -1,0 +1,5 @@
+# Java: runtime
+
+- Memory leaks: a stream, connection or client not closed with try-with-resources; a `static` collection that only grows; a `ThreadLocal` never removed; a listener registered and never removed.
+- Concurrency is a detection check, not a verdict. Does the diff introduce, use or change a multi-threading mechanism: a thread, executor, virtual thread, `CompletableFuture`, `Future.get`, parallel stream, `synchronized`, `Lock`, atomic type, `volatile` field, concurrent collection, queue consumer, scheduled task, or a new shared field on an object used by more than one thread? When it does, leave a low comment that names the mechanism ("adds an `AtomicBoolean` shared by the job and the consumer") and says a concurrency review is needed. Raise the severity only when you can point at a concrete defect, never because concurrency is present.
+- Performance: blocking I/O in a loop, a query in a loop (N+1), `Pattern.compile` per call, an unbounded read of a remote response, a hot path made slower, `String` concatenation in a loop.
