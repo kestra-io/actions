@@ -1,0 +1,261 @@
+name: Code review
+
+# AI review of a pull request with Open Code Review (ocr): inline comments, a sticky summary with a verdict on top and a
+# gate on critical findings, so each CI calls one workflow instead of repeating
+# the review steps.
+#
+# The caller triggers it on `pull_request` (opened, reopened, ready_for_review, synchronize) and must
+# grant the permissions declared below. A caller can also trigger it by hand (workflow_dispatch) and pass `pr-number`. Draft, fork and Dependabot pull requests are skipped: the
+# first cost tokens for nothing, the others have no access to the LLM secrets.
+#
+# Gemini on Vertex AI, through its OpenAI compatible endpoint. The token comes from Workload Identity Federation, no key:
+# the organization variables GCP_WIF_PROVIDER, GCP_CI_REVIEWER_SERVICE_ACCOUNT (aiplatform.endpoints.predict) and GCP_CI_REVIEWER_PROJECT
+# are read.
+#
+# Rules: the repository's `.opencodereview/rule.json` (base branch) and the organization's, the same file of
+# kestra-io/actions, are merged by composite/code-review-merge-rules into one file passed to OCR as `--rule`. OCR uses the
+# first entry matching a file, so entries with the same path are joined, the repository's first, and the other
+# organization entries stay for the files the repository has no entry for. include and exclude are the union.
+
+on:
+  workflow_call:
+    inputs:
+      pr-number:
+        description: "Number of the pull request to review, for a manual run (workflow_dispatch). A pull_request run ignores it"
+        required: false
+        type: string
+        default: ''
+    secrets:
+      OTLP_ENDPOINT:
+        required: false
+      OTLP_HEADERS:
+        required: false
+
+concurrency:
+  group: code-review-${{ github.repository }}-${{ inputs.pr-number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# actions: read lets otel-instrument find the current job, id-token: write lets the job authenticate to Google Cloud.
+# contents stays read: resolve_outdated is left off, as GitHub gates resolving a thread on contents: write.
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  pull-requests: write
+  issues: read
+
+env:
+  OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
+
+jobs:
+  review:
+    name: Code review
+    if: >-
+      ${{ (github.event_name == 'pull_request'
+      && !github.event.pull_request.draft
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]')
+      || (github.event_name == 'workflow_dispatch' && inputs.pr-number != '') }}
+    runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    steps:
+      - name: Setup - OpenTelemetry
+        uses: kestra-io/actions/actions/otel-instrument@main
+        if: ${{ env.OTLP_ENDPOINT != '' }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          otlp-endpoint: ${{ secrets.OTLP_ENDPOINT }}
+          otlp-headers: "${{ secrets.OTLP_HEADERS }}"
+          host-metrics-enabled: 'true'
+          service-name: "Github Actions - ${{ github.repository }} - ${{ github.workflow }}"
+
+      # The pull request of a pull_request run, or the one named by a manual run. A manual run reviews a draft but not a
+      # fork pull request, which has no access to the LLM secrets.
+      - name: Review - Resolve the pull request
+        id: pr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr-number || github.event.pull_request.number }}
+        run: |
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::'$PR_NUMBER' is not a pull request number"
+            exit 1
+          fi
+          pr=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")
+          if [ "$(jq -r '.state' <<< "$pr")" != "open" ]; then
+            echo "::error::Pull request #${PR_NUMBER} is not open"
+            exit 1
+          fi
+          if [ "$(jq -r '.head.repo.full_name' <<< "$pr")" != "$GH_REPO" ]; then
+            echo "::error::Pull request #${PR_NUMBER} comes from a fork"
+            exit 1
+          fi
+          {
+            echo "number=${PR_NUMBER}"
+            jq -r '"base-sha=\(.base.sha)\nbase-ref=\(.base.ref)\nhead-sha=\(.head.sha)"' <<< "$pr"
+          } >> "$GITHUB_OUTPUT"
+
+      # The pull request description and the issues it closes tell the reviewer what the change is for. Both are
+      # written by the author, so they only go through env and the output delimiter is random.
+      - name: Review - Gather pull request context
+        id: context
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          pr_body=$(gh pr view "$PR_NUMBER" --json body --jq .body)
+          {
+            gh pr view "$PR_NUMBER" --json title,body --jq '"Pull request: \(.title)\n\n\(.body)"'
+            for issue in $(grep -oiE '(fix(e[sd])?|close[sd]?|resolve[sd]?)[[:space:]]+#[0-9]+' <<< "$pr_body" | grep -oE '[0-9]+' | sort -u | head -n 3); do
+              printf '\n---\n'
+              gh issue view "$issue" --json title,body --jq '"Linked issue: \(.title)\n\n\(.body)"' || true
+            done
+          } > "$RUNNER_TEMP/pr-context.txt"
+          head -c 6000 "$RUNNER_TEMP/pr-context.txt" > "$RUNNER_TEMP/pr-background.txt"
+
+          delimiter="OCR_$(openssl rand -hex 16)"
+          {
+            echo "background<<${delimiter}"
+            cat "$RUNNER_TEMP/pr-background.txt"
+            echo
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: GCP - Auth with the Reviewer service account (Workload Identity Federation)
+        id: gcp
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_CI_REVIEWER_SERVICE_ACCOUNT }}
+          export_environment_variables: false
+          create_credentials_file: false
+
+      # The base branch, not the pull request: its rules must not be editable by the change under review.
+      - name: Checkout - Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pr.outputs.base-sha }}
+          persist-credentials: false
+
+      - name: Review - Merge the repository and organization rules
+        id: rules
+        uses: kestra-io/actions/composite/code-review-merge-rules@feat/ocr-code-review-action # TODO back to @main before the merge
+
+      # Checks out the base branch and fetches the pull request head objects itself, so the head's files are never
+      # written to the workspace. checkpoint_range stays off: with it a later push only reviews its own commits, and
+      # the gate below would pass on a blocking finding of an earlier push that is still there.
+      - name: Review - Open Code Review
+        id: ocr
+        uses: alibaba/open-code-review@b3d51d1260798705a67a6e771b5d2c1b35d1bc79 # v1.14.17
+        env:
+          # OCR's own spans and metrics (model, tokens, latency, never the prompts), in the gha namespace, ocr dataset.
+          OCR_ENABLE_TELEMETRY: ${{ env.OTLP_ENDPOINT != '' && '1' || '0' }}
+          OTEL_EXPORTER_OTLP_ENDPOINT: ${{ secrets.OTLP_ENDPOINT }}
+          OTEL_EXPORTER_OTLP_HEADERS: ${{ secrets.OTLP_HEADERS }}
+          OTEL_SERVICE_NAME: "Github Actions - ${{ github.repository }} - ${{ github.workflow }} - OCR"
+          OTEL_RESOURCE_ATTRIBUTES: service.namespace=gha,data_stream.namespace=gha,data_stream.dataset=ocr
+        with:
+          ocr_version: '1.14.17'
+          llm_url: https://aiplatform.googleapis.com/v1/projects/${{ vars.GCP_CI_REVIEWER_PROJECT }}/locations/global/endpoints/openapi/chat/completions
+          llm_auth_token: ${{ steps.gcp.outputs.access_token }}
+          llm_model: 'google/gemini-4-argon'
+          llm_protocol: 'openai'
+          llm_use_anthropic: 'false'
+          # The default body disables thinking, which Vertex does not take.
+          llm_extra_body: '{}'
+          effort: 'medium'
+          max_tokens_budget: '150000'
+          review_concurrency: '6'
+          pr_number: ${{ steps.pr.outputs.number }}
+          base_ref: ${{ steps.pr.outputs.base-ref }}
+          head_sha: ${{ steps.pr.outputs.head-sha }}
+          rule: ${{ steps.rules.outputs.rule-file }}
+          background: ${{ steps.context.outputs.background }}
+          sticky_summary: 'true'
+          incremental: 'true'
+          incremental_overlap_mode: 'inclusive_iou'
+          route_severity_below: 'low'
+          route_categories: 'style,documentation'
+          stream_progress: 'true'
+          upload_artifacts: 'false'
+
+      # The verdict goes right under OCR's markers, which must stay first for the summary to remain sticky, and is
+      # replaced on each run. A failure to post it is a warning: the gate below must still run.
+      - name: Review - Add the verdict to the summary and fail on blocking findings
+        shell: bash
+        env:
+          FAIL_ON_SEVERITIES: 'critical'
+          SUMMARY_URL: ${{ steps.ocr.outputs.summary_comment_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result=$(ls -t "$RUNNER_TEMP"/ocr-review.*/ocr-result.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$result" ]; then
+            echo "::error::OCR result not found, failing closed"
+            exit 1
+          fi
+
+          counts=$(jq -c '
+            [.comments[]? | (.severity // "" | ascii_downcase)] as $severities
+            | reduce ("critical", "high", "medium", "low") as $level ({}; .[$level] = ($severities | map(select(. == $level)) | length))
+          ' "$result")
+          critical=$(jq '.critical' <<< "$counts")
+          high=$(jq '.high' <<< "$counts")
+          tally=$(jq -r '"🔴 \(.critical) critical · 🟠 \(.high) high · 🟡 \(.medium) medium · ⚪ \(.low) low"' <<< "$counts")
+
+          if [ "$critical" -gt 0 ]; then
+            verdict="> [!CAUTION]
+          > **Verdict: 🔴 BLOCK** — $critical critical finding(s) fail the check."
+          elif [ "$high" -gt 0 ]; then
+            verdict="> [!WARNING]
+          > **Verdict: 🟠 REQUEST CHANGES** — $high high finding(s) to fix before merge."
+          else
+            verdict="> [!NOTE]
+          > **Verdict: 🟢 APPROVE** — no critical or high finding."
+          fi
+          printf '<!-- ocr-verdict -->\n%s\n>\n> %s\n>\n> AI review: a proposal, the decision belongs to the human reviewer.\n<!-- /ocr-verdict -->\n' \
+            "$verdict" "$tally" > "$RUNNER_TEMP/verdict.md"
+
+          comment_id="${SUMMARY_URL##*issuecomment-}"
+          if [ -n "$SUMMARY_URL" ] && [[ "$comment_id" =~ ^[0-9]+$ ]]; then
+            {
+              gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --jq .body \
+                | sed '/^<!-- ocr-verdict -->$/,/^<!-- \/ocr-verdict -->$/d' \
+                | awk -v verdict="$(cat "$RUNNER_TEMP/verdict.md")" '!done && $0 !~ /^<!--.*-->$/ { print verdict; done = 1 } { print } END { if (!done) print verdict }' \
+                > "$RUNNER_TEMP/summary.md" \
+                && gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F body=@"$RUNNER_TEMP/summary.md" > /dev/null
+            } || echo "::warning::Could not add the verdict to the summary comment"
+          else
+            echo "::warning::No summary comment to add the verdict to"
+          fi
+
+          blocking=$(jq --arg severities "$FAIL_ON_SEVERITIES" '
+            ($severities | ascii_downcase | gsub("[[:space:]]"; "") | split(",")) as $deny
+            | [.comments[]? | (.severity // "" | ascii_downcase) as $severity | select($deny | index($severity) != null)]
+            | length
+          ' "$result")
+
+          echo "Findings at ${FAIL_ON_SEVERITIES}: ${blocking}"
+          if [ "$blocking" -gt 0 ]; then
+            echo "::error::Open Code Review found ${blocking} finding(s) at ${FAIL_ON_SEVERITIES}"
+            exit 1
+          fi
+
+  otel-export-trace:
+    if: ${{ always() && needs.review.result != 'skipped' }}
+    name: OpenTelemetry Export Trace
+    runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
+    needs: [review]
+    steps:
+      - name: OpenTelemetry - Export trace
+        uses: kestra-io/actions/actions/otel-export-trace@main
+        if: ${{ env.OTLP_ENDPOINT != '' }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          otlp-endpoint: ${{ secrets.OTLP_ENDPOINT }}
+          otlp-headers: "${{ secrets.OTLP_HEADERS }}"
+          logs-enabled: 'true'
+          service-name: "Github Actions - ${{ github.repository }} - ${{ github.workflow }}"
