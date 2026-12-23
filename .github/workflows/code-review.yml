@@ -82,7 +82,8 @@ jobs:
             echo "::error::'$PR_NUMBER' is not a pull request number"
             exit 1
           fi
-          pr=$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}")
+          api() { curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
+          pr=$(api "https://api.github.com/repos/${GH_REPO}/pulls/${PR_NUMBER}")
           if [ "$(jq -r '.state' <<< "$pr")" != "open" ]; then
             echo "::error::Pull request #${PR_NUMBER} is not open"
             exit 1
@@ -106,12 +107,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
-          pr_body=$(gh pr view "$PR_NUMBER" --json body --jq .body)
+          api() { curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$@"; }
+          pr=$(api "https://api.github.com/repos/${GH_REPO}/pulls/${PR_NUMBER}")
+          pr_body=$(jq -r '.body // ""' <<< "$pr")
           {
-            gh pr view "$PR_NUMBER" --json title,body --jq '"Pull request: \(.title)\n\n\(.body)"'
+            jq -r '"Pull request: \(.title)\n\n\(.body // "")"' <<< "$pr"
             for issue in $(grep -oiE '(fix(e[sd])?|close[sd]?|resolve[sd]?)[[:space:]]+#[0-9]+' <<< "$pr_body" | grep -oE '[0-9]+' | sort -u | head -n 3); do
               printf '\n---\n'
-              gh issue view "$issue" --json title,body --jq '"Linked issue: \(.title)\n\n\(.body)"' || true
+              api "https://api.github.com/repos/${GH_REPO}/issues/${issue}" | jq -r '"Linked issue: \(.title)\n\n\(.body // "")"' || true
             done
           } > "$RUNNER_TEMP/pr-context.txt"
           head -c 6000 "$RUNNER_TEMP/pr-context.txt" > "$RUNNER_TEMP/pr-background.txt"
@@ -220,13 +223,15 @@ jobs:
             "$verdict" "$tally" > "$RUNNER_TEMP/verdict.md"
 
           comment_id="${SUMMARY_URL##*issuecomment-}"
+          comment_url="https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}"
           if [ -n "$SUMMARY_URL" ] && [[ "$comment_id" =~ ^[0-9]+$ ]]; then
             {
-              gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" --jq .body \
+              curl -fsS -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$comment_url" | jq -r .body \
                 | sed '/^<!-- ocr-verdict -->$/,/^<!-- \/ocr-verdict -->$/d' \
                 | awk -v verdict="$(cat "$RUNNER_TEMP/verdict.md")" '!done && $0 !~ /^<!--.*-->$/ { print verdict; done = 1 } { print } END { if (!done) print verdict }' \
                 > "$RUNNER_TEMP/summary.md" \
-                && gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${comment_id}" -F body=@"$RUNNER_TEMP/summary.md" > /dev/null
+                && jq -Rs '{body: .}' "$RUNNER_TEMP/summary.md" \
+                | curl -fsS -X PATCH -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$comment_url" --data @- > /dev/null
             } || echo "::warning::Could not add the verdict to the summary comment"
           else
             echo "::warning::No summary comment to add the verdict to"
