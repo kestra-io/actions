@@ -266,6 +266,18 @@ jobs:
             --plugins-dir kestra-ee/plugins \
             --concurrency 50
 
+      # Not released yet, so absent from the compatibility catalog the step above reads. Remove this step once they
+      # are: develop would otherwise hold their snapshot instead of their last release.
+      - name: Download unreleased EE plugins
+        if: ${{ inputs.use-kestra-base-images && matrix.image.tag != '-slim' && github.ref_name == 'develop' }}
+        run: |
+          kestractl plugins download \
+            --plugins "io.kestra.plugin.ee:plugin-ee-terraform:1.0.0-SNAPSHOT io.kestra.plugin.ee:plugin-ee-opentofu:1.0.0-SNAPSHOT io.kestra.plugin.ee:plugin-ee-ansible:1.0.0-SNAPSHOT" \
+            --maven-repository "https://europe-west1-maven.pkg.dev/kestra-host/maven-snapshot" \
+            --maven-username oauth2accesstoken \
+            --maven-password "${{ steps.glogin.outputs.access_token }}" \
+            --plugins-dir kestra-ee/plugins
+
       - name: Download OSS plugins
         if: ${{ inputs.use-kestra-base-images && matrix.image.tag != '-slim' }}
         run: |
