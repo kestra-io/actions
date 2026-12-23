@@ -20,6 +20,11 @@ on:
         required: false
         type: string
         default: ''
+      workspace:
+        description: "Terraform workspace, exported as TF_WORKSPACE"
+        required: false
+        type: string
+        default: 'default'
 
 permissions:
   contents: read
@@ -30,6 +35,8 @@ jobs:
     # Same rule as security-scan.yml: fixed per repository, never a caller input.
     runs-on: ${{ github.event.repository.private && 'kestra-private-4cpu-4gb' || 'ubuntu-latest' }}
     timeout-minutes: 15
+    env:
+      TF_WORKSPACE: ${{ inputs.workspace }}
     defaults:
       run:
         shell: bash
@@ -70,14 +77,17 @@ jobs:
         run: terraform fmt -check -recursive -diff
 
       # Retried: provider downloads from the registry or GitHub release assets intermittently fail.
+      # Runs even when fmt failed, so one CI run reports every problem.
       - name: terraform init (no backend)
+        if: ${{ !cancelled() }}
         run: |
           for i in 1 2 3; do
-            terraform init -backend=false -input=false && exit 0
+            terraform init -backend=false -input=false -lockfile=readonly && exit 0
             echo "init failed (attempt $i), retrying in 10s..."
             sleep 10
           done
           exit 1
 
       - name: terraform validate
+        if: ${{ !cancelled() }}
         run: terraform validate
