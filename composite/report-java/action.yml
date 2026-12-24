@@ -36,6 +36,8 @@ runs:
         check_name: Java Tests Report
         report_paths: '**/build/test-results/test/TEST-*.xml'
         fail_on_failure: 'false'
+        # A test that passes when Gradle retries it is not a failure. One that fails every try still is.
+        check_retries: 'true'
         summary: 'true'
         detailed_summary: 'true'
         require_tests: 'false'
