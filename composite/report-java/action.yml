@@ -27,7 +27,7 @@ runs:
   using: composite
   steps:
     - name: Test - Publish Test Results
-      uses: mikepenz/action-junit-report@a9170d5795813c01ab4901ffb045b52bab4ab09d # v6.5.0
+      uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
       id: test-report
       continue-on-error: true
       env:
@@ -91,7 +91,7 @@ runs:
       id: gcp-wif
       if: ${{ job.status == 'success' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.gcp-check.outputs.oidc == 'true' }}
       continue-on-error: true
-      uses: 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093' # v3.0.0
+      uses: 'google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77' # v3.1.0
       with:
         token_format: 'access_token'
         workload_identity_provider: ${{ inputs.workload-identity-provider }}
@@ -158,7 +158,7 @@ runs:
     # Gradle dependency
     - name: Java - Gradle dependency graph
       if: ${{ inputs.dependency-graph == 'true' && job.status == 'success' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      uses: gradle/actions/dependency-submission@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      uses: gradle/actions/dependency-submission@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       continue-on-error: true
       env:
         JAVA_OPTS: "-Xmx2g -XX:MaxMetaspaceSize=1g"
