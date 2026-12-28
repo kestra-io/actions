@@ -1,0 +1,219 @@
+{
+  "rules": [
+    {
+      "path": ".github/**/*.{yml,yaml}",
+      "rule": ".opencodereview/rules/gha-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": ".github/**/*.{yml,yaml}",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/action.{yml,yaml}",
+      "rule": ".opencodereview/rules/gha-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/action.{yml,yaml}",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.sql",
+      "rule": ".opencodereview/rules/kestra-sql-migrations.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.sql",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.gradle",
+      "rule": ".opencodereview/rules/gradle.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.gradle",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.gradle.kts",
+      "rule": ".opencodereview/rules/gradle.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.gradle.kts",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/gradle.properties",
+      "rule": ".opencodereview/rules/gradle.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/gradle.properties",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/libs.versions.toml",
+      "rule": ".opencodereview/rules/gradle.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/libs.versions.toml",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/java-regression.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/java-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/kestra-java-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/java-data.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/java-runtime.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/java-architecture.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/kestra-java-plugin.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/src/main/java/io/kestra/plugin/**/*.java",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/java-regression.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/java-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/kestra-java-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/java-data.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/java-runtime.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/java-architecture.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{java,kt,kts}",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/typescript-regression.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/typescript-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/vue-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/kestra-vue-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/typescript-runtime.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/typescript-architecture.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/vue.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.vue",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}",
+      "rule": ".opencodereview/rules/typescript-regression.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}",
+      "rule": ".opencodereview/rules/typescript-security.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}",
+      "rule": ".opencodereview/rules/typescript-runtime.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}",
+      "rule": ".opencodereview/rules/typescript-architecture.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.{ts,tsx,js,jsx,mjs,cjs,mts,cts}",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*",
+      "rule": ".opencodereview/rules/common-discipline.md",
+      "merge_system_rule": true
+    }
+  ]
+}

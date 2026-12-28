@@ -1,0 +1,6 @@
+# Java: regression sweep and conventions
+
+- Any behaviour that works at the merge-base and does not after this diff (see critical case 1). State whether the linked issue declares it: quote the line, or say the issue does not ask for it.
+- A changed persisted or exchanged format: a storage file or object name, a column or its meaning, a serialized field, a queue message, a cache key. The previous release runs next to this one during a rolling upgrade and runs alone after a rollback. Check that it still reads what this diff writes and that this diff still reads what it wrote. A value the old code cannot find, or reads as missing or empty with no error, is critical case 1, unless the linked issue asks for it. A fallback in the new reader does not cover the old reader. A backport note in the pull request description is not proof: read what it ships.
+- A rule of the repository's own guide (AGENTS.md, CLAUDE.md) that the diff breaks. Cite the rule.
+- When the pull request also changes the UI: a renamed or removed JSON field the UI still reads, a changed route, method or status code the UI does not follow, a new enum value the UI does not handle, a new required request field the UI does not send.
