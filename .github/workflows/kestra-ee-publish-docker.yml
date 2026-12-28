@@ -247,10 +247,7 @@ jobs:
             echo "TAG '$TAG' is not a real release, skipping minor_semver"
           fi
 
-          # Never embed the OAuth access token in this URL: this string can reach the Docker
-          # build as the KESTRA_PLUGINS build-arg, which bakes the credential into the image
-          # layer history. Build-time private-plugin install authenticates through kestractl
-          # (--maven-username/--maven-password) in the download steps below, not through here.
+          # Kept without credentials: the legacy install step adds the token on the runner only.
           PRIVATE_REPO="--repositories=https://europe-west1-maven.pkg.dev/kestra-host/maven"
           if [[ "${{ inputs.plugin-version }}" == *"-SNAPSHOT" ]]; then
             echo "plugins=$PRIVATE_REPO-snapshot --repositories=https://central.sonatype.com/repository/maven-snapshots ${{ matrix.image.plugins }}" >> $GITHUB_OUTPUT
@@ -311,6 +308,36 @@ jobs:
         run: |
           cp build/executable/* kestra-ee/docker/app/kestra && chmod +x kestra-ee/docker/app/kestra
 
+      # Plugins — legacy path (use-kestra-base-images: false). They are installed on the runner
+      # rather than by the Dockerfile so that the registry token never reaches a build-arg or an
+      # image layer (kestra-io/actions 4a966b99ee); the Dockerfile's COPY of docker/ ships them.
+      - name: Setup - Java
+        if: ${{ !inputs.use-kestra-base-images && matrix.image.tag != '-slim' }}
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: 'temurin'
+          java-version: ${{ inputs.java-version }}
+
+      - name: Plugins - Install on the runner
+        if: ${{ !inputs.use-kestra-base-images && matrix.image.tag != '-slim' }}
+        shell: bash
+        env:
+          PLUGINS: ${{ steps.vars.outputs.plugins }}
+          MAVEN_TOKEN: ${{ steps.glogin.outputs.access_token }}
+        run: |
+          set -f
+          if [ -z "$MAVEN_TOKEN" ]; then
+            echo "::error::No registry token from GCP - Auth, the EE plugins cannot be downloaded."
+            exit 1
+          fi
+          PRIVATE_HOST="https://europe-west1-maven.pkg.dev"
+          AUTHENTICATED_HOST="https://oauth2accesstoken:${MAVEN_TOKEN}@europe-west1-maven.pkg.dev"
+          kestra-ee/docker/app/kestra plugins install -p kestra-ee/docker/app/plugins ${PLUGINS//"$PRIVATE_HOST"/"$AUTHENTICATED_HOST"}
+          if grep -rqF "$MAVEN_TOKEN" kestra-ee/docker; then
+            echo "::error::The registry token was found under kestra-ee/docker, refusing to build an image that would contain it."
+            exit 1
+          fi
+
       # Sequential, not parallel: docker/login-action writes to the shared
       # ~/.docker/config.json via read-modify-write. Running these concurrently
       # races on that file and can silently drop one registry's credentials
@@ -352,7 +379,6 @@ jobs:
           network: host
           build-args: |
             ${{ inputs.use-kestra-base-images && format('BASE_IMAGE={0}', inputs.java-version == '21' && matrix.image.base-image-jre21 || matrix.image.base-image-jre25) || '' }}
-            KESTRA_PLUGINS=${{ !inputs.use-kestra-base-images && steps.vars.outputs.plugins || '' }}
             APT_PACKAGES=${{ matrix.image.packages }}
             PYTHON_LIBRARIES=${{ matrix.image.python-libraries }}
 
